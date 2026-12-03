@@ -6,7 +6,7 @@
             </h3>
           </div>
           <div class="card-body">
-            <div style="display:grid; grid-template-columns: 1.2fr 1fr; gap: 2rem;">
+            <div class="sandbox-grid" style="display:grid; grid-template-columns: 1.2fr 1fr; gap: 2rem;">
               <!-- Form -->
               <div style="display:flex; flex-direction:column; gap:0.25rem;">
                 <div class="form-row">
@@ -24,11 +24,9 @@
                 </div>
 
                 <div class="form-group">
-                  <label for="sandbox-api-key">Kunci Akses Keamanan (API Key)</label>
-                  <span class="desc">Pilih API Key (Bearer Token) dari daftar kredensial Anda</span>
-                  <select id="sandbox-api-key">
-                    <option value="supersecretapikey">Memuat API Key...</option>
-                  </select>
+                  <label for="sandbox-api-key">Kunci Akses Keamanan (API Key / Bearer Token)</label>
+                  <span class="desc">Tempel API Key Anda (key_...) atau kosongkan untuk memakai sesi login dashboard aktif</span>
+                  <input type="password" id="sandbox-api-key" placeholder="key_... (opsional, default memakai sesi dashboard)">
                 </div>
 
                 <div class="form-group">
@@ -38,7 +36,7 @@
 
                 <button id="btn-send-message" style="padding: 0.75rem; margin-top: 0.5rem;">
                   <svg width="16" height="16" fill="white" viewBox="0 0 24 24" style="transform:rotate(45deg);"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
-                  Kirim Pesan (Lewat Queue Anti-Ban)
+                  Kirim Pesan (Lewat Persistent Queue)
                 </button>
               </div>
 
@@ -48,7 +46,7 @@
                 <div class="console-box" id="response-console">// Response dari request POST akan ditampilkan di sini setelah dikirim...</div>
                 
                 <p style="font-size:0.75rem; color:var(--text-muted); line-height:1.4; margin-top:0.5rem; background:#f1f5f9; padding:0.75rem; border-radius:6px;">
-                  💡 <strong>Catatan:</strong> Karena sistem ini mengimplementasikan **Anti-Ban Throttling**, jika Anda mengirim pesan berurutan, request API Sandbox Anda akan menunggu antrean mengetik (typing simulation) selesai diproses secara berurutan agar aman dari blokir Meta.
+                  💡 <strong>Catatan:</strong> Sistem ini menggunakan <strong>Smart Rate-Limit Queue</strong> persisten di MySQL. Pengiriman akan diproses berurutan dengan simulasi mengetik dan jeda aman.
                 </p>
               </div>
             </div>

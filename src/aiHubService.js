@@ -12,8 +12,9 @@ async function handleIncomingMessage(sessionId, phone, incomingText, socket, io,
     return;
   }
 
-  // 1. Fetch all active MCP clients
-  const activeMcps = await db.getMcpRegistries();
+  // 1. Fetch all active MCP clients scoped to this session's owner (tenant isolation)
+  const ownerUserId = parseInt(String(sessionId).split('_')[0], 10);
+  const activeMcps = await db.getMcpRegistries(Number.isFinite(ownerUserId) ? ownerUserId : null);
   const enabledMcps = activeMcps.filter(m => m.is_active === 1);
 
   // If no MCPs are registered or active, we can fallback to standard conversation or skip
@@ -189,29 +190,28 @@ async function handleIncomingMessage(sessionId, phone, incomingText, socket, io,
       }
 
       console.log(`[AI Hub] Sending tool result back to Gemini:`, toolResult);
-            // Refresh efek "Mengetik..." setelah memanggil alat, saat AI mensintesis jawaban final
-        try {
-          await socket.sendPresenceUpdate('composing', currentJid);
-        } catch (e) {}
+      // Refresh efek "Mengetik..." setelah memanggil alat, saat AI mensintesis jawaban final
+      try {
+        await socket.sendPresenceUpdate('composing', currentJid);
+      } catch (e) {}
 
-        // Feed the function execution result back to the model
-        result = await model.generateContent({
-          contents: [
-          ...contents,
-          {
-            role: 'model',
-            parts: response.candidates[0].content.parts
-          },
-          {
-            role: 'user',
-            parts: [{
-              functionResponse: {
-                name: call.name,
-                response: { result: toolResult }
-              }
-            }]
+      // Append model tool call & function response to conversation contents for multi-step calls
+      contents.push({
+        role: 'model',
+        parts: response.candidates[0].content.parts
+      });
+      contents.push({
+        role: 'user',
+        parts: [{
+          functionResponse: {
+            name: call.name,
+            response: { result: toolResult }
           }
-        ]
+        }]
+      });
+
+      result = await model.generateContent({
+        contents
       });
 
       response = result.response;

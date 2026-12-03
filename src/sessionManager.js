@@ -2,6 +2,8 @@ const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = requi
 const pino = require('pino');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const axios = require('axios');
 
 const SESSION_DIR = process.env.SESSION_DIR || './sessions';
 
@@ -21,24 +23,74 @@ if (!fs.existsSync(SESSION_DIR)) {
   }
 }
 
-// Active sessions registry
+// Active sessions registry & concurrency guards
 const sessions = new Map();
+const initializingSessions = new Set();
 
 // Global Socket.io reference (set once from index.js, persists across reconnects)
 let globalIo = null;
 
 /**
  * Set the global Socket.io instance — call this once from index.js at startup
- * @param {object} io - Socket.io server instance
+ * @param {object} ioInstance - Socket.io server instance
  */
 function setGlobalIo(ioInstance) {
   globalIo = ioInstance;
 }
 
 /**
- * Trigger webhook notification to ONFIX on logout
+ * Dispatch signed webhook to workspace endpoints + legacy ONFIX_WEBHOOK_URL
+ */
+async function dispatchWebhook(userId, eventType, payload) {
+  try {
+    const db = require('./db');
+    const endpoints = await db.getActiveWebhookEndpointsForEvent(userId, eventType);
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const rawBody = JSON.stringify({ event: eventType, timestamp, data: payload });
+
+    for (const ep of endpoints) {
+      const signature = crypto
+        .createHmac('sha256', ep.secret)
+        .update(`${timestamp}.${rawBody}`)
+        .digest('hex');
+
+      axios.post(ep.url, rawBody, {
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Handcap-Event': eventType,
+          'X-Handcap-Timestamp': timestamp,
+          'X-Handcap-Signature': `sha256=${signature}`
+        },
+        timeout: 5000
+      }).then(res => {
+        db.logWebhookDelivery(ep.id, userId, eventType, payload, 'delivered', res.status, null);
+      }).catch(err => {
+        const statusCode = err.response?.status || null;
+        db.logWebhookDelivery(ep.id, userId, eventType, payload, 'failed', statusCode, err.message);
+      });
+    }
+  } catch (err) {
+    console.error(`[Webhook] Dispatch error for user ${userId}:`, err.message);
+  }
+}
+
+/**
+ * Trigger webhook notification on logout (workspace webhooks + legacy ONFIX_WEBHOOK_URL)
  */
 function sendWebhookNotification(sessionId, status) {
+  const userId = parseInt(String(sessionId).split('_')[0], 10);
+  const cleanSession = String(sessionId).replace(/^\d+_/, '');
+  const payload = {
+    sessionId: cleanSession,
+    status,
+    message: `WhatsApp session '${cleanSession}' has been logged out and requires scanning QR code.`,
+    timestamp: new Date().toISOString()
+  };
+
+  if (Number.isFinite(userId)) {
+    dispatchWebhook(userId, 'session.update', payload);
+  }
+
   const webhookUrl = process.env.ONFIX_WEBHOOK_URL;
   if (!webhookUrl) return;
 
@@ -51,14 +103,7 @@ function sendWebhookNotification(sessionId, status) {
     return;
   }
 
-  const data = JSON.stringify({
-    event: 'session_update',
-    sessionId: sessionId.replace(/^\d+_/, ''),
-    status: status,
-    message: `WhatsApp session '${sessionId.replace(/^\d+_/, '')}' has been logged out and requires scanning QR code.`,
-    timestamp: new Date().toISOString()
-  });
-
+  const data = JSON.stringify({ event: 'session_update', ...payload });
   const protocol = parsedUrl.protocol === 'https:' ? require('https') : require('http');
   const req = protocol.request({
     hostname: parsedUrl.hostname,
@@ -68,7 +113,8 @@ function sendWebhookNotification(sessionId, status) {
     headers: {
       'Content-Type': 'application/json',
       'Content-Length': Buffer.byteLength(data)
-    }
+    },
+    timeout: 5000
   }, (res) => {
     console.log(`[Webhook: ${sessionId}] Notification sent to ONFIX. Status code: ${res.statusCode}`);
   });
@@ -107,12 +153,18 @@ async function initSession(sessionId, io = null, forceRestart = false) {
   // Always prefer global io (persists across reconnects even when no user is logged in)
   const effectiveIo = globalIo || io;
 
+  // Prevent concurrent initialization race conditions
+  if (initializingSessions.has(sessionId)) {
+    console.log(`[SessionManager] Init already in progress for ${sessionId}, skipping duplicate.`);
+    return sessions.get(sessionId);
+  }
+
   // If session already exists, manage transition
   if (sessions.has(sessionId) && !forceRestart) {
     const existing = sessions.get(sessionId);
     if (effectiveIo) existing.io = effectiveIo;
     if (existing.status === 'connected') {
-      if (effectiveIo) effectiveIo.to(sessionId).emit('status', { status: 'connected', sessionId });
+      if (effectiveIo) effectiveIo.to(sessionId).emit('status', { status: 'connected', sessionId: sessionId.replace(/^\d+_/, '') });
       return existing;
     }
     if (existing.status === 'connecting' || existing.status === 'qr') {
@@ -120,62 +172,78 @@ async function initSession(sessionId, io = null, forceRestart = false) {
     }
   }
 
-  console.log(`[SessionManager] Initializing session: ${sessionId}`);
-  const sessionPath = path.join(SESSION_DIR, sessionId);
-
-  // Secure subfolder permissions
-  if (!fs.existsSync(sessionPath)) {
-    fs.mkdirSync(sessionPath, { recursive: true, mode: 0o700 });
-  } else {
-    try {
-      fs.chmodSync(sessionPath, 0o700);
-    } catch (e) {}
-  }
-
-  // Load auth state from multi-file storage
-  const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-
-  // Fetch the latest WhatsApp Web version to avoid 405 Method Not Allowed error
-  let version = [2, 3000, 1017531287]; // Fallback version
+  initializingSessions.add(sessionId);
   try {
-    const { fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
-    const latestVersion = await fetchLatestBaileysVersion();
-    if (latestVersion && latestVersion.version) {
-      version = latestVersion.version;
-      console.log(`[SessionManager: ${sessionId}] Fetched latest WA Web version: ${version.join('.')}`);
+    console.log(`[SessionManager] Initializing session: ${sessionId}`);
+    const sessionPath = path.join(SESSION_DIR, sessionId);
+
+    // Clean up previous socket/timers on restart
+    if (sessions.has(sessionId)) {
+      const prev = sessions.get(sessionId);
+      if (prev.pingInterval) {
+        clearInterval(prev.pingInterval);
+        prev.pingInterval = null;
+      }
+      if (prev.reconnectTimer) {
+        clearTimeout(prev.reconnectTimer);
+        prev.reconnectTimer = null;
+      }
+      if (prev.socket) {
+        try {
+          prev.socket.ev.removeAllListeners();
+          prev.socket.end();
+        } catch (e) {}
+      }
     }
-  } catch (err) {
-    console.warn(`[SessionManager: ${sessionId}] Failed to fetch latest WA Web version, using fallback:`, err.message);
-  }
 
-  // Configure WASocket with custom settings
-  const socket = makeWASocket({
-    auth: state,
-    version,
-    printQRInTerminal: false,
-    logger: pino({ level: 'silent' }),
-    browser: ['HANDCAP API Gateway', 'Chrome', '1.0.0']
-  });
+    // Secure subfolder permissions
+    if (!fs.existsSync(sessionPath)) {
+      fs.mkdirSync(sessionPath, { recursive: true, mode: 0o700 });
+    } else {
+      try {
+        fs.chmodSync(sessionPath, 0o700);
+      } catch (e) {}
+    }
 
-  // Clear any existing ping interval to prevent leaks
-  if (sessions.has(sessionId)) {
-    const prev = sessions.get(sessionId);
-    if (prev.pingInterval) clearInterval(prev.pingInterval);
-  }
+    // Load auth state from multi-file storage
+    const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
 
-  const sessionData = {
-    id: sessionId,
-    socket,
-    status: 'connecting',
-    qr: null,
-    reconnectCount: sessions.get(sessionId)?.reconnectCount || 0,
-    queue: sessions.get(sessionId)?.queue || [], // preserve any queued messages
-    isProcessing: false,
-    pingInterval: null,
-    io: effectiveIo // use global io, not per-socket io
-  };
+    // Fetch the latest WhatsApp Web version to avoid 405 Method Not Allowed error
+    let version = [2, 3000, 1017531287]; // Fallback version
+    try {
+      const { fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
+      const latestVersion = await fetchLatestBaileysVersion();
+      if (latestVersion && latestVersion.version) {
+        version = latestVersion.version;
+        console.log(`[SessionManager: ${sessionId}] Fetched latest WA Web version: ${version.join('.')}`);
+      }
+    } catch (err) {
+      console.warn(`[SessionManager: ${sessionId}] Failed to fetch latest WA Web version, using fallback:`, err.message);
+    }
 
-  sessions.set(sessionId, sessionData);
+    // Configure WASocket with custom settings
+    const socket = makeWASocket({
+      auth: state,
+      version,
+      printQRInTerminal: false,
+      logger: pino({ level: 'silent' }),
+      browser: ['HANDCAP API Gateway', 'Chrome', '1.0.0']
+    });
+
+    const sessionData = {
+      id: sessionId,
+      socket,
+      status: 'connecting',
+      qr: null,
+      reconnectCount: sessions.get(sessionId)?.reconnectCount || 0,
+      queue: sessions.get(sessionId)?.queue || [], // preserve any queued messages
+      isProcessing: false,
+      pingInterval: null,
+      reconnectTimer: null,
+      io: effectiveIo // use global io, not per-socket io
+    };
+
+    sessions.set(sessionId, sessionData);
 
   // Emit status helper — always uses globalIo so broadcasts work even when no user is in dashboard
   const emitStatus = (status, extra = {}) => {
@@ -332,9 +400,11 @@ async function initSession(sessionId, io = null, forceRestart = false) {
         }, 30000);
       }
 
-      // Process any queued messages
-      processQueue(sessionId).catch(err => {
-        console.error(`[SessionManager: ${sessionId}] Queue processing error on connection open:`, err.message);
+      // Recover any persistent jobs from MySQL & process queue
+      recoverPendingJobs(sessionId).then(() => {
+        return processQueue(sessionId);
+      }).catch(err => {
+        console.error(`[SessionManager: ${sessionId}] Queue recovery/processing error on connection open:`, err.message);
       });
     }
 
@@ -347,9 +417,7 @@ async function initSession(sessionId, io = null, forceRestart = false) {
 
       const statusCode = lastDisconnect?.error?.output?.statusCode;
 
-      // ONLY treat as permanent logout if WhatsApp explicitly revokes the session
-      // 401 alone is NOT enough — it can be a temporary server-side hiccup or network drop
-      // True logout = DisconnectReason.loggedOut (515) OR 403 (banned) OR 419 (policy violation)
+      // True logout = DisconnectReason.loggedOut (401) OR 403 (banned) OR 419 (policy violation)
       const isLoggedOut = statusCode === DisconnectReason.loggedOut ||
                          statusCode === 403 ||
                          statusCode === 419;
@@ -363,19 +431,21 @@ async function initSession(sessionId, io = null, forceRestart = false) {
         // Immediate reconnect if Baileys requests restart, otherwise exponential back-off
         let delay = 1000;
         if (statusCode !== DisconnectReason.restartRequired) {
-          // Scale delay: 5s → 10s → 20s → 40s → max 60s
           delay = Math.min(60000, Math.pow(2, sessionData.reconnectCount) * 5000);
           sessionData.reconnectCount++;
         } else {
-          // restartRequired = immediate reconnect, reset counter
           sessionData.reconnectCount = 0;
         }
 
         console.log(`[SessionManager: ${sessionId}] Reconnecting in ${delay}ms (Attempt #${sessionData.reconnectCount})...`);
 
-        setTimeout(async () => {
+        if (sessionData.reconnectTimer) {
+          clearTimeout(sessionData.reconnectTimer);
+        }
+        sessionData.reconnectTimer = setTimeout(async () => {
+          sessionData.reconnectTimer = null;
+          if (!sessions.has(sessionId)) return; // Session was deleted while waiting
           try {
-            // Always use globalIo so reconnect works even if original socket is gone
             await initSession(sessionId, globalIo || io, true);
           } catch (err) {
             console.error(`[SessionManager: ${sessionId}] Auto-reconnect failed:`, err.message);
@@ -394,7 +464,6 @@ async function initSession(sessionId, io = null, forceRestart = false) {
 
         sessions.delete(sessionId);
 
-        // Only delete credentials on true logout (403/419/515)
         try {
           fs.rmSync(sessionPath, { recursive: true, force: true });
         } catch (err) {
@@ -404,7 +473,10 @@ async function initSession(sessionId, io = null, forceRestart = false) {
     }
   });
 
-  return sessionData;
+    return sessionData;
+  } finally {
+    initializingSessions.delete(sessionId);
+  }
 }
 
 /**
@@ -425,8 +497,46 @@ function formatPhoneNumber(phone) {
 }
 
 /**
+ * Recover pending/interrupted persistent jobs from MySQL into session queue
+ */
+async function recoverPendingJobs(sessionId) {
+  const session = sessions.get(sessionId);
+  if (!session) return;
+  try {
+    const db = require('./db');
+    const pendingJobs = await db.getPendingMessageJobs(sessionId);
+    if (pendingJobs.length === 0) return;
+
+    const existingJobIds = new Set(session.queue.map(item => item.jobId).filter(Boolean));
+    let recovered = 0;
+
+    for (const job of pendingJobs) {
+      if (existingJobIds.has(job.id)) continue;
+      const formattedPhone = formatPhoneNumber(job.recipient);
+      session.queue.push({
+        jobId: job.id,
+        cleanPhone: `${formattedPhone}@s.whatsapp.net`,
+        message: job.message,
+        priority: job.priority || 'normal',
+        resolve: () => {},
+        reject: () => {},
+        fakeMsgId: job.id,
+        resolved: true,
+        skipChatHistory: false
+      });
+      recovered++;
+    }
+    if (recovered > 0) {
+      console.log(`[SessionManager: ${sessionId}] Recovered ${recovered} pending persistent job(s) from MySQL.`);
+    }
+  } catch (err) {
+    console.error(`[SessionManager: ${sessionId}] Failed to recover pending jobs:`, err.message);
+  }
+}
+
+/**
  * Processes the message queue sequentially for a specific session.
- * Mimics human-like typing states and adds safe cool-down delays to avoid spam bans.
+ * Mimics human-like typing states and adds safe rate-limiting delays.
  * @param {string} sessionId 
  */
 async function processQueue(sessionId) {
@@ -442,6 +552,8 @@ async function processQueue(sessionId) {
   session.isProcessing = true;
 
   console.log(`[SessionManager: ${sessionId}] Started processing message queue (${session.queue.length} in queue).`);
+  const db = require('./db');
+  const userId = parseInt(String(sessionId).split('_')[0], 10);
 
   while (session.queue.length > 0) {
     if (session.status !== 'connected') {
@@ -450,45 +562,62 @@ async function processQueue(sessionId) {
     }
 
     const task = session.queue.shift();
-    const { cleanPhone, message, priority, resolve, reject, fakeMsgId } = task;
+    const { jobId, cleanPhone, message, priority, resolve, reject, fakeMsgId, skipChatHistory } = task;
+    const phoneOnly = cleanPhone.split('@')[0];
+
+    if (jobId) {
+      await db.updateMessageJobStatus(jobId, 'processing', null, null, true);
+    }
+
+    let sentMessage = null;
+    let sendSucceeded = false;
 
     try {
-      // 1. Simulate human typing (Presence update composing)
-      console.log(`[SessionManager: ${sessionId}] Simulating typing presence to ${cleanPhone}...`);
-      await session.socket.sendPresenceUpdate('composing', cleanPhone);
+      // 1. Simulate human typing (non-fatal if presence update fails)
+      try {
+        await session.socket.sendPresenceUpdate('composing', cleanPhone);
+        const typingDelay = priority === 'high'
+          ? Math.floor(Math.random() * 500) + 500
+          : Math.floor(Math.random() * 1500) + 1500;
+        await new Promise(r => setTimeout(r, typingDelay));
+      } catch (presenceErr) {}
 
-      // Random delay for typing: between 1.5s to 3s (but only 500ms - 1000ms for high-priority OTP)
-      const typingDelay = priority === 'high'
-        ? Math.floor(Math.random() * 500) + 500
-        : Math.floor(Math.random() * 1500) + 1500;
-      await new Promise(r => setTimeout(r, typingDelay));
+      // 2. Send the message via Baileys
+      sentMessage = await session.socket.sendMessage(cleanPhone, { text: message });
+      sendSucceeded = true;
 
-      // 2. Send the message
-      const sentMessage = await session.socket.sendMessage(cleanPhone, { text: message });
-      
-      // Pause typing simulation
-      await session.socket.sendPresenceUpdate('paused', cleanPhone);
-      
-      console.log(`[SessionManager: ${sessionId}] Message sent successfully to ${cleanPhone}. MsgId: ${sentMessage.key.id}`);
-      
-      // Save outgoing message to chat history immediately
-      const db = require('./db');
-      const phoneOnly = cleanPhone.split('@')[0];
-      await db.saveChatMessage(sessionId, sentMessage.key.id, phoneOnly, message, true);
+      try {
+        await session.socket.sendPresenceUpdate('paused', cleanPhone);
+      } catch (e) {}
 
-      // Update log database if it was queued during connecting
-      if (fakeMsgId) {
-        console.log(`[SessionManager: ${sessionId}] Updating database status for queued message: ${fakeMsgId} -> ${sentMessage.key.id}`);
-        await db.updateMessageStatus(fakeMsgId, sentMessage.key.id, 'sent');
+      const realMsgId = sentMessage?.key?.id || null;
+      const finalJobStatus = realMsgId ? 'sent' : 'unknown';
+
+      console.log(`[SessionManager: ${sessionId}] Message ${finalJobStatus} to ${cleanPhone}. MsgId: ${realMsgId}`);
+
+      if (jobId) {
+        await db.updateMessageJobStatus(jobId, finalJobStatus, realMsgId, null, false);
       }
 
-      // Broadcast outgoing message to update the chat room UI immediately
-      if (session.io) {
-        const userId = sessionId.split('_')[0];
+      if (fakeMsgId && realMsgId) {
+        await db.updateMessageStatus(fakeMsgId, realMsgId, finalJobStatus);
+      }
+
+      // Save outgoing message to chat history unless redacted (e.g. password reset link)
+      if (!skipChatHistory && realMsgId) {
+        try {
+          await db.saveChatMessage(sessionId, realMsgId, phoneOnly, message, true);
+        } catch (chatErr) {
+          console.warn(`[SessionManager: ${sessionId}] Failed to save chat history:`, chatErr.message);
+        }
+      }
+
+      // Broadcast outgoing message to dashboard UI
+      if (session.io && !skipChatHistory && realMsgId) {
         const userSessionId = sessionId.replace(`${userId}_`, '');
         session.io.to(`user_${userId}`).emit('new-message', {
           sessionId: userSessionId,
-          msgId: sentMessage.key.id,
+          msgId: realMsgId,
           phone: phoneOnly,
           message: message,
           fromMe: true,
@@ -496,37 +625,63 @@ async function processQueue(sessionId) {
         });
       }
 
+      if (Number.isFinite(userId)) {
+        dispatchWebhook(userId, 'message.status', {
+          jobId: jobId || null,
+          msgId: realMsgId,
+          recipient: phoneOnly,
+          status: finalJobStatus,
+          sessionId: sessionId.replace(`${userId}_`, '')
+        });
+      }
+
       if (!task.resolved) {
+        task.resolved = true;
         resolve(sentMessage);
       }
-
     } catch (err) {
-      console.error(`[SessionManager: ${sessionId}] Failed to send queued message to ${cleanPhone}:`, err.message);
-      // Ensure we clear the typing state in case of failure
-      try {
-        await session.socket.sendPresenceUpdate('paused', cleanPhone);
-      } catch (e) {}
+      if (sendSucceeded) {
+        // Provider already accepted the message; do not report failure
+        if (!task.resolved) {
+          task.resolved = true;
+          resolve(sentMessage);
+        }
+      } else {
+        console.error(`[SessionManager: ${sessionId}] Failed to send queued message to ${cleanPhone}:`, err.message);
+        try {
+          await session.socket.sendPresenceUpdate('paused', cleanPhone);
+        } catch (e) {}
 
-      if (fakeMsgId) {
-        const db = require('./db');
-        await db.updateMessageStatus(fakeMsgId, 'FAILED_' + Date.now(), 'failed');
-      }
+        if (jobId) {
+          await db.updateMessageJobStatus(jobId, 'failed', null, err.message, false);
+        }
+        if (fakeMsgId) {
+          await db.updateMessageStatus(fakeMsgId, 'FAILED_' + Date.now(), 'failed');
+        }
+        if (Number.isFinite(userId)) {
+          dispatchWebhook(userId, 'message.status', {
+            jobId: jobId || null,
+            recipient: phoneOnly,
+            status: 'failed',
+            error: err.message,
+            sessionId: sessionId.replace(`${userId}_`, '')
+          });
+        }
 
-      if (!task.resolved) {
-        reject(err);
+        if (!task.resolved) {
+          task.resolved = true;
+          reject(err);
+        }
       }
     }
 
-    // 3. Post-send cool-down delay to prevent Meta spam detection (Banned prevention)
+    // 3. Post-send cool-down delay
     if (session.queue.length > 0) {
       const nextTask = session.queue[0];
       const useShortCooldown = priority === 'high' || (nextTask && nextTask.priority === 'high');
-
-      // Random cool-down delay: short (500ms-1s) for high-priority OTP; normal (3s-6s) for broadcasts
       const cooldownDelay = useShortCooldown
         ? Math.floor(Math.random() * 500) + 500
         : Math.floor(Math.random() * 3000) + 3000;
-      console.log(`[SessionManager: ${sessionId}] Waiting ${cooldownDelay}ms cool-down before sending next message...`);
       await new Promise(r => setTimeout(r, cooldownDelay));
     }
   }
@@ -536,14 +691,15 @@ async function processQueue(sessionId) {
 }
 
 /**
- * Send text message using specific session (Pushed to anti-ban queue with priority support)
+ * Send text message using specific session (Persisted to MySQL + Rate-limit Queue)
  * @param {string} sessionId 
  * @param {string} phone 
  * @param {string} message 
  * @param {string} priority - 'high' | 'normal'
- * @returns {Promise<object>} Baileys sendMessage response object
+ * @param {object} options - { idempotencyKey, skipChatHistory, asyncQueue }
+ * @returns {Promise<object>}
  */
-async function sendMessage(sessionId, phone, message, priority = 'normal') {
+async function sendMessage(sessionId, phone, message, priority = 'normal', options = {}) {
   const session = sessions.get(sessionId);
   if (!session) {
     throw new Error(`Session '${sessionId}' not found. Please connect the session first.`);
@@ -554,41 +710,69 @@ async function sendMessage(sessionId, phone, message, priority = 'normal') {
     throw new Error(`Session '${sessionId}' is not connected. Current status: ${session.status}`);
   }
 
-  // Sanitize the phone number and format to WhatsApp JID using international standard
   const formattedPhone = formatPhoneNumber(phone);
   const cleanPhone = `${formattedPhone}@s.whatsapp.net`;
+  const userId = parseInt(String(sessionId).split('_')[0], 10);
+  const db = require('./db');
 
-  // Push message to the queue to prevent simultaneous spamming (Anti-Ban strategy)
+  let jobId = 'JOB_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex');
+  if (Number.isFinite(userId)) {
+    try {
+      const { job, deduplicated } = await db.createMessageJob({
+        id: jobId,
+        userId,
+        sessionId,
+        recipient: formattedPhone,
+        message: options.skipChatHistory ? '[REDACTED_SENSITIVE_MESSAGE]' : message,
+        priority,
+        idempotencyKey: options.idempotencyKey || null
+      });
+      if (deduplicated) {
+        return {
+          jobId: job.id,
+          key: { id: job.provider_msg_id || job.id },
+          status: job.status,
+          deduplicated: true,
+          job
+        };
+      }
+      jobId = job.id;
+    } catch (dbErr) {
+      console.warn(`[SessionManager: ${sessionId}] Failed to persist message job:`, dbErr.message);
+    }
+  }
+
   return new Promise((resolve, reject) => {
-    const fakeMsgId = isConnecting ? 'QUEUED_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7) : null;
+    const fakeMsgId = (isConnecting || options.asyncQueue) ? jobId : null;
     const queueItem = {
+      jobId,
       cleanPhone,
       message,
       priority,
       resolve,
       reject,
       fakeMsgId,
-      resolved: false
+      resolved: false,
+      skipChatHistory: !!options.skipChatHistory
     };
 
     if (priority === 'high') {
       session.queue.unshift(queueItem);
-      console.log(`[SessionManager: ${sessionId}] High-priority message queued at front for ${formattedPhone}`);
     } else {
       session.queue.push(queueItem);
-      console.log(`[SessionManager: ${sessionId}] Normal-priority message queued for ${formattedPhone}`);
     }
 
     if (session.status === 'connected') {
       processQueue(sessionId).catch(err => {
         console.error(`[SessionManager: ${sessionId}] Queue error:`, err.message);
       });
-    } else {
-      // Resolve immediately for background queued messages so the ONFIX API request doesn't block or timeout
-      console.log(`[SessionManager: ${sessionId}] Session is ${session.status}. Resolving API call with queued status.`);
+    }
+
+    if (isConnecting || options.asyncQueue) {
       queueItem.resolved = true;
       resolve({
-        key: { id: fakeMsgId },
+        jobId,
+        key: { id: jobId },
         status: 'queued'
       });
     }
@@ -597,8 +781,6 @@ async function sendMessage(sessionId, phone, message, priority = 'normal') {
 
 /**
  * Gracefully logout and destroy a session
- * @param {string} sessionId 
- * @param {object} io 
  */
 async function deleteSession(sessionId, io = null) {
   const session = sessions.get(sessionId);
@@ -606,6 +788,10 @@ async function deleteSession(sessionId, io = null) {
     if (session.pingInterval) {
       clearInterval(session.pingInterval);
       session.pingInterval = null;
+    }
+    if (session.reconnectTimer) {
+      clearTimeout(session.reconnectTimer);
+      session.reconnectTimer = null;
     }
     try {
       await session.socket.logout();
@@ -626,10 +812,11 @@ async function deleteSession(sessionId, io = null) {
     }
   }
 
-  if (io) {
+  const ioRef = globalIo || io;
+  if (ioRef) {
     const userId = sessionId.split('_')[0];
     const userSessionId = sessionId.replace(`${userId}_`, '');
-    io.to(sessionId).emit('status', { status: 'disconnected', sessionId: userSessionId });
+    ioRef.to(sessionId).emit('status', { status: 'disconnected', sessionId: userSessionId });
     const userSessions = getAllSessionsStatus()
       .filter(s => s.id.startsWith(`${userId}_`))
       .map(s => ({
@@ -637,13 +824,32 @@ async function deleteSession(sessionId, io = null) {
         status: s.status,
         qr: s.qr
       }));
-    io.to(`user_${userId}`).emit('all-sessions', userSessions);
+    ioRef.to(`user_${userId}`).emit('all-sessions', userSessions);
+  }
+}
+
+/**
+ * Gracefully close all active sockets and timers on process shutdown
+ */
+async function shutdownAllSessions() {
+  for (const [sessionId, session] of sessions.entries()) {
+    if (session.pingInterval) {
+      clearInterval(session.pingInterval);
+      session.pingInterval = null;
+    }
+    if (session.reconnectTimer) {
+      clearTimeout(session.reconnectTimer);
+      session.reconnectTimer = null;
+    }
+    try {
+      session.socket.end();
+    } catch (e) {}
+    console.log(`[SessionManager] Closed session ${sessionId} for shutdown.`);
   }
 }
 
 /**
  * Auto-load existing sessions from disk on startup
- * @param {object} io 
  */
 async function autoLoadSessions(io = null) {
   if (!fs.existsSync(SESSION_DIR)) return;
@@ -657,7 +863,6 @@ async function autoLoadSessions(io = null) {
       if (fs.statSync(fullPath).isDirectory()) {
         const credsExist = fs.existsSync(path.join(fullPath, 'creds.json'));
         if (credsExist) {
-          // Ensure folder name follows the user-session naming convention [userId]_[sessionName]
           if (!/^\d+_.+$/.test(file)) {
             console.warn(`[SessionManager] Skipping folder "${file}" as it does not follow the required "userId_sessionName" pattern.`);
             continue;
@@ -671,7 +876,6 @@ async function autoLoadSessions(io = null) {
       }
     }
 
-    // Auto-init default session if no folder is found
     if (!loadedAny) {
       console.log('[SessionManager] No saved sessions found. Initializing default session (User 1).');
       initSession('1_default', io).catch((err) => {
@@ -691,5 +895,7 @@ module.exports = {
   getAllSessionsStatus,
   formatPhoneNumber,
   setGlobalIo,
+  shutdownAllSessions,
+  dispatchWebhook,
   sessions
 };

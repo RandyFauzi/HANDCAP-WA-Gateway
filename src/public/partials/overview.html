@@ -55,7 +55,7 @@
 </div>
 
 <!-- Two-column section: Recent Campaigns + Quick Actions -->
-<div style="display: grid; grid-template-columns: 1fr 300px; gap: 1rem; align-items: start;">
+<div class="overview-two-col" style="display: grid; grid-template-columns: 1fr 300px; gap: 1rem; align-items: start;">
 
   <!-- Recent Campaigns -->
   <div style="background: var(--bg-card); border: 1px solid var(--border-color); border-radius: var(--radius-lg); box-shadow: var(--shadow-sm); overflow: hidden;">
@@ -91,20 +91,20 @@
     <div style="font-size: 0.82rem; font-weight: 700; color: var(--text-title); margin-bottom: 0.75rem;">Status Sistem</div>
     <div style="display: flex; flex-direction: column; gap: 0.55rem; margin-bottom: 1.1rem;">
       <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.8rem;">
-        <span style="color: var(--text-muted);">Anti-Ban Queue</span>
+        <span style="color: var(--text-muted);">Smart Rate-Limit Queue</span>
         <span style="background: #dcfce7; color: #16a34a; font-size: 0.7rem; font-weight: 700; padding: 0.15rem 0.5rem; border-radius: 999px;">Aktif</span>
       </div>
       <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.8rem;">
         <span style="color: var(--text-muted);">Engine</span>
-        <span style="color: var(--text-title); font-weight: 600; font-size: 0.75rem;">Baileys WS</span>
+        <span style="color: var(--text-title); font-weight: 600; font-size: 0.75rem;">Baileys WS + MySQL Jobs</span>
       </div>
       <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.8rem;">
         <span style="color: var(--text-muted);">Antrian</span>
         <span style="color: var(--text-title); font-weight: 600;" id="stats-queue-status">Idle</span>
       </div>
       <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.8rem;">
-        <span style="color: var(--text-muted);">Port Server</span>
-        <span style="color: var(--text-title); font-weight: 600; font-family: monospace;">:3001</span>
+        <span style="color: var(--text-muted);">Gateway Host</span>
+        <span style="color: var(--text-title); font-weight: 600; font-family: monospace;" id="stats-server-host">localhost</span>
       </div>
     </div>
 

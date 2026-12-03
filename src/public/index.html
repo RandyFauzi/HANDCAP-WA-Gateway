@@ -949,6 +949,45 @@
       background-color: #cbd5e1;
       border-radius: 3px;
     }
+
+    /* Responsive Mobile & Tablet Enhancements */
+    .mobile-menu-btn {
+      display: none;
+      background: var(--bg-slate);
+      border: 1px solid var(--border-color);
+      border-radius: var(--radius-md);
+      padding: 0.45rem 0.6rem;
+      cursor: pointer;
+      color: var(--text-title);
+      align-items: center;
+      justify-content: center;
+      margin-right: 0.75rem;
+    }
+    @media (max-width: 900px) {
+      .mobile-menu-btn {
+        display: inline-flex;
+      }
+      .sidebar {
+        position: fixed;
+        left: -260px;
+        top: 0;
+        bottom: 0;
+        z-index: 999;
+        transition: left 0.25s ease;
+      }
+      .sidebar.mobile-open {
+        left: 0;
+        box-shadow: 4px 0 24px rgba(15, 23, 42, 0.15);
+      }
+      .overview-two-col,
+      .broadcast-grid,
+      .sandbox-grid {
+        grid-template-columns: 1fr !important;
+      }
+      .main-content {
+        padding: 1.25rem !important;
+      }
+    }
   </style>
 </head>
 <body>
@@ -963,7 +1002,12 @@
     
     <!-- NAVBAR -->
     <header class="navbar">
-      <div class="nav-title" id="nav-current-title">Overview Dashboard</div>
+      <div style="display:flex; align-items:center;">
+        <button class="mobile-menu-btn" onclick="document.getElementById('app-sidebar').classList.toggle('mobile-open')" title="Menu">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
+        </button>
+        <div class="nav-title" id="nav-current-title">Overview Dashboard</div>
+      </div>
       
       <div class="server-status">
         <div class="status-dot"></div>
@@ -998,6 +1042,9 @@
         <div style="padding: 4rem 2rem; text-align: center;"><div class="spinner" style="margin: 0 auto; width: 24px; height: 24px;"></div><p style="margin-top: 0.75rem; font-size: 0.85rem; color: var(--text-muted);">Memuat halaman...</p></div>
       </div>
       <div class="tab-content" id="tab-aihub">
+        <div style="padding: 4rem 2rem; text-align: center;"><div class="spinner" style="margin: 0 auto; width: 24px; height: 24px;"></div><p style="margin-top: 0.75rem; font-size: 0.85rem; color: var(--text-muted);">Memuat halaman...</p></div>
+      </div>
+      <div class="tab-content" id="tab-logs">
         <div style="padding: 4rem 2rem; text-align: center;"><div class="spinner" style="margin: 0 auto; width: 24px; height: 24px;"></div><p style="margin-top: 0.75rem; font-size: 0.85rem; color: var(--text-muted);">Memuat halaman...</p></div>
       </div>
     </main>
@@ -1310,6 +1357,7 @@
       'tab-chat': '/partials/chat.html',
       'tab-broadcasts': '/partials/broadcasts.html',
       'tab-sandbox': '/partials/sandbox.html',
+      'tab-logs': '/partials/logs.html',
       'tab-docs': '/partials/docs.html',
       'tab-settings': '/partials/settings.html',
       'tab-users': '/partials/users.html',
@@ -1381,8 +1429,9 @@
       // Update curl code
       const curlEl = document.getElementById('curl-code');
       if (curlEl) {
-        curlEl.innerHTML = `curl -X POST ${origin}/api/v1/send-message \\
-  -H "Authorization: Bearer supersecretapikey" \\
+        curlEl.innerHTML = `curl -X POST ${origin}/api/v2/messages \\
+  -H "Authorization: Bearer &lt;YOUR_API_KEY&gt;" \\
+  -H "Idempotency-Key: otp-order-1001" \\
   -H "Content-Type: application/json" \\
   -d '{
     "phone": "62895366583095",
@@ -1398,9 +1447,10 @@
         laravelEl.innerHTML = `use Illuminate\\Support\\Facades\\Http;
 
 $response = Http::withHeaders([
-    'Authorization' => 'Bearer supersecretapikey',
+    'Authorization' => 'Bearer <YOUR_API_KEY>',
+    'Idempotency-Key' => 'otp-order-1001',
     'Content-Type' => 'application/json'
-])->post('${origin}/api/v1/send-message', [
+])->post('${origin}/api/v2/messages', [
     'phone' => '62895366583095',
     'message' => 'Halo! Kode OTP keamanan Anda adalah: 8842',
     'session' => 'default',
@@ -1409,19 +1459,20 @@ $response = Http::withHeaders([
 
 if ($response->successful()) {
     $data = $response->json();
-    // Berhasil diproses
+    // Berhasil masuk antrean persisten (HTTP 202)
 }`;
       }
 
       // Update nodejs code
       const nodejsEl = document.getElementById('nodejs-code');
       if (nodejsEl) {
-        nodejsEl.innerHTML = `const apiKey = 'supersecretapikey';
+        nodejsEl.innerHTML = `const apiKey = '&lt;YOUR_API_KEY&gt;';
 
-fetch('${origin}/api/v1/send-message', {
+fetch('${origin}/api/v2/messages', {
   method: 'POST',
   headers: {
     'Authorization': \`Bearer \\\${apiKey}\`,
+    'Idempotency-Key': 'otp-order-1001',
     'Content-Type': 'application/json'
   },
   body: JSON.stringify({
@@ -1441,9 +1492,10 @@ fetch('${origin}/api/v1/send-message', {
       if (pythonEl) {
         pythonEl.innerHTML = `import requests
 
-url = "${origin}/api/v1/send-message"
+url = "${origin}/api/v2/messages"
 headers = {
-    "Authorization": "Bearer supersecretapikey",
+    "Authorization": "Bearer <YOUR_API_KEY>",
+    "Idempotency-Key": "otp-order-1001",
     "Content-Type": "application/json"
 }
 payload = {
@@ -1495,9 +1547,19 @@ print(response.json())`;
       const titleLabel = document.getElementById('nav-current-title');
       if (titleLabel) titleLabel.innerText = menuItemElement.innerText.trim();
 
+      // Close mobile sidebar drawer on navigation
+      const sidebar = document.getElementById('app-sidebar');
+      if (sidebar) sidebar.classList.remove('mobile-open');
+
       // Trigger chat load when entering chat tab
       if (tabId === 'tab-chat') {
         loadChats();
+      }
+
+      // Trigger delivery logs & webhooks load
+      if (tabId === 'tab-logs') {
+        if (typeof loadDeliveryLogs === 'function') loadDeliveryLogs();
+        if (typeof loadWebhooks === 'function') loadWebhooks();
       }
 
       // Trigger settings load when entering settings tab
@@ -1524,6 +1586,8 @@ print(response.json())`;
       // Trigger overview refresh when returning to dashboard
       if (tabId === 'tab-overview') {
         if (typeof loadOverviewCampaigns === 'function') loadOverviewCampaigns();
+        const hostEl = document.getElementById('stats-server-host');
+        if (hostEl) hostEl.innerText = window.location.host;
         checkSystemStats();
       }
     }
@@ -1875,11 +1939,25 @@ print(response.json())`;
           fillClass = 'success';
         } else if (c.status === 'processing') {
           statusBadge = '<span class="badge badge-warning">Proses...</span>';
+        } else if (c.status === 'paused') {
+          statusBadge = '<span class="badge badge-info">Dijeda</span>';
+        } else if (c.status === 'cancelled') {
+          statusBadge = '<span class="badge badge-danger">Dibatalkan</span>';
+          fillClass = 'danger';
         } else if (c.status === 'failed') {
           statusBadge = '<span class="badge badge-danger">Gagal</span>';
           fillClass = 'danger';
         } else {
-          statusBadge = `<span class="badge badge-info">${c.status}</span>`;
+          statusBadge = `<span class="badge badge-info">${escapeHtml(c.status)}</span>`;
+        }
+
+        let controlBtns = '';
+        if (c.status === 'processing' || c.status === 'pending') {
+          controlBtns = `<button class="btn-secondary" onclick="controlCampaign('${c.id}', 'pause')" style="padding: 0.3rem 0.55rem; font-size: 0.72rem; border-radius: 4px;" title="Jeda">⏸</button>
+                         <button class="btn-danger" onclick="controlCampaign('${c.id}', 'cancel')" style="padding: 0.3rem 0.55rem; font-size: 0.72rem; border-radius: 4px;" title="Batalkan">✕</button>`;
+        } else if (c.status === 'paused') {
+          controlBtns = `<button class="btn-secondary" onclick="controlCampaign('${c.id}', 'resume')" style="padding: 0.3rem 0.55rem; font-size: 0.72rem; border-radius: 4px; color:var(--success);" title="Lanjutkan">▶</button>
+                         <button class="btn-danger" onclick="controlCampaign('${c.id}', 'cancel')" style="padding: 0.3rem 0.55rem; font-size: 0.72rem; border-radius: 4px;" title="Batalkan">✕</button>`;
         }
 
         tr.innerHTML = `
@@ -1903,9 +1981,12 @@ print(response.json())`;
             ${statusBadge}
           </td>
           <td>
-            <button class="btn-secondary" onclick="viewCampaignDetails('${c.id}')" style="padding: 0.35rem 0.7rem; font-size: 0.75rem; border-radius: 4px;">
-              🔍 Logs
-            </button>
+            <div style="display:flex; gap:0.35rem; align-items:center;">
+              <button class="btn-secondary" onclick="viewCampaignDetails('${c.id}')" style="padding: 0.35rem 0.7rem; font-size: 0.75rem; border-radius: 4px;">
+                🔍 Logs
+              </button>
+              ${controlBtns}
+            </div>
           </td>
         `;
         
@@ -2411,28 +2492,7 @@ print(response.json())`;
     }
 
     async function loadSandboxApiKeys() {
-      const selectEl = document.getElementById('sandbox-api-key');
-      if (!selectEl) return;
-      
-      try {
-        const response = await apiFetch('/api/v1/api-keys');
-        const res = await response.json();
-        
-        if (res.status === 'success' && res.data && res.data.length > 0) {
-          selectEl.innerHTML = '';
-          res.data.forEach(k => {
-            const actualKey = k.key_value || k.key_preview || '';
-            const option = document.createElement('option');
-            option.value = actualKey;
-            option.innerText = `${k.name} (${k.key_preview})`;
-            selectEl.appendChild(option);
-          });
-        } else {
-          selectEl.innerHTML = '<option value="supersecretapikey">Default API Key (supersecretapikey)</option>';
-        }
-      } catch (err) {
-        selectEl.innerHTML = '<option value="supersecretapikey">Default API Key (supersecretapikey)</option>';
-      }
+      // Sandbox now uses optional pasted API key or active JWT session token; no plaintext keys stored.
     }
 
     let revealedApiKeys = new Set();
@@ -2485,29 +2545,18 @@ print(response.json())`;
           day: '2-digit', month: 'short', year: 'numeric'
         });
 
-        // Fallback to key_preview if key_value is not stored (for very old keys)
-        const actualKey = k.key_value || k.key_preview || '';
-        const isOldHashedKey = !k.key_value && k.key_preview.includes('...');
+        const lastUsed = k.last_used_at
+          ? new Date(k.last_used_at).toLocaleString('id-ID', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
+          : 'Belum pernah';
 
         tr.innerHTML = `
           <td style="font-weight: 700; color: var(--text-title); text-align: left;">
             ${escapeHtml(k.name)}
+            <div style="font-size:0.7rem; font-weight:400; color:var(--text-muted); margin-top:2px;">Terakhir dipakai: ${escapeHtml(lastUsed)}</div>
           </td>
           <td style="font-family: monospace; font-size: 0.8rem; text-align: left;">
-            <span id="key-val-${k.id}" data-full-key="${escapeHtml(actualKey)}" data-preview="${escapeHtml(k.key_preview)}">••••••••••••••••••••••••••••••••</span>
-            <div style="display:inline-flex; gap: 0.25rem; margin-left: 0.5rem; vertical-align: middle; align-items: center;">
-              ${isOldHashedKey ? `
-                <span style="color: var(--text-muted); font-size: 0.7rem; font-style: italic;">(Hanya preview: ${escapeHtml(k.key_preview)})</span>
-              ` : `
-                <button class="btn-secondary" id="key-toggle-btn-${k.id}" style="padding: 0.15rem 0.35rem; font-size: 0.7rem; border-radius: 4px; display: inline-flex; align-items: center;" onclick="toggleApiKeyVisibility(${k.id})">
-                  <!-- Eye Open Icon (Lucide Eye) -->
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:inline-block;"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
-                </button>
-                <button class="btn-secondary" style="padding: 0.15rem 0.35rem; font-size: 0.7rem; border-radius: 4px; display: inline-flex; align-items: center;" onclick="copyApiKeyToClipboard('${escapeHtml(actualKey)}')">
-                  Salin
-                </button>
-              `}
-            </div>
+            <span class="badge badge-info" style="font-family:monospace;">${escapeHtml(k.key_preview || 'key_***')}</span>
+            <span style="color: var(--text-muted); font-size: 0.72rem; margin-left: 0.4rem;">(Tersimpan terenkripsi SHA-256)</span>
           </td>
           <td>
             ${createdDate}
@@ -2920,13 +2969,8 @@ print(response.json())`;
         });
       }
 
-      // 2. Load API Key from localStorage
-      if (localStorage.getItem('handcap_api_key')) {
-        const key = localStorage.getItem('handcap_api_key');
-        if (sandboxApiKeyInput) sandboxApiKeyInput.value = key;
-        const settingsKey = document.getElementById('settings-api-key');
-        if (settingsKey) settingsKey.value = key;
-      }
+      // 2. Clean up any legacy stored API keys from browser localStorage
+      localStorage.removeItem('handcap_api_key');
 
       // 3. Socket.io Handlers
       socket = io({
@@ -3108,12 +3152,9 @@ print(response.json())`;
             return;
           }
 
-          localStorage.setItem('handcap_api_key', apiKey);
-          const settingsKey = document.getElementById('settings-api-key');
-          if (settingsKey) settingsKey.value = apiKey;
-
+          const bearerToken = apiKey || localStorage.getItem('handcap_token') || '';
           btnSendMessage.disabled = true;
-          btnSendMessage.innerHTML = '<div class="spinner" style="border-left-color: white; width:12px; height:12px; display: inline-block;"></div> Memproses antrean Anti-Ban...';
+          btnSendMessage.innerHTML = '<div class="spinner" style="border-left-color: white; width:12px; height:12px; display: inline-block;"></div> Memproses antrean persisten...';
           responseConsole.className = 'console-box';
           responseConsole.innerText = 'Mengirim request POST ke /api/v1/send-message...';
 
@@ -3122,7 +3163,7 @@ print(response.json())`;
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
-                'Authorization': `Bearer ${apiKey}`
+                'Authorization': `Bearer ${bearerToken}`
               },
               body: JSON.stringify({ phone, message, session })
             });
@@ -3146,7 +3187,7 @@ print(response.json())`;
             btnSendMessage.disabled = false;
             btnSendMessage.innerHTML = `
               <svg width="16" height="16" fill="white" viewBox="0 0 24 24" style="transform:rotate(45deg); display: inline-block; margin-right: 4px;"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
-              Kirim Pesan (Lewat Queue Anti-Ban)
+              Kirim Pesan (Lewat Persistent Queue)
             `;
           }
         });
@@ -3265,6 +3306,141 @@ print(response.json())`;
       // E. Run app bindings
       initApp();
     });
+    // Campaign Control (Pause / Resume / Cancel)
+    async function controlCampaign(campaignId, action) {
+      try {
+        const response = await apiFetch(`/api/v1/broadcasts/${campaignId}/${action}`, { method: 'POST' });
+        const res = await response.json();
+        if (response.ok && res.status === 'success') {
+          showToast('Kampanye Diperbarui', res.message || `Status kampanye: ${action}`, 'success');
+          loadCampaigns();
+        } else {
+          showToast('Gagal', res.message || 'Tidak dapat mengubah status kampanye.', 'error');
+        }
+      } catch (err) {
+        showToast('Error', err.message, 'error');
+      }
+    }
+
+    // Delivery Logs & Webhooks Console
+    async function loadDeliveryLogs() {
+      const tbody = document.getElementById('delivery-logs-table-body');
+      const filterEl = document.getElementById('jobs-status-filter');
+      if (!tbody) return;
+      const status = filterEl ? filterEl.value : '';
+      try {
+        const url = status ? `/api/v1/jobs?status=${encodeURIComponent(status)}` : '/api/v1/jobs';
+        const res = await (await apiFetch(url)).json();
+        if (res.status !== 'success' || !res.data || res.data.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; padding:2rem; color:var(--text-muted);">Belum ada data job pengiriman.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = res.data.map(j => {
+          const dt = new Date(j.created_at).toLocaleString('id-ID', { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit', second:'2-digit' });
+          let badge = `<span class="badge badge-info">${escapeHtml(j.status)}</span>`;
+          if (j.status === 'sent') badge = '<span class="badge badge-success">Sent</span>';
+          else if (j.status === 'failed') badge = '<span class="badge badge-danger">Failed</span>';
+          else if (j.status === 'processing' || j.status === 'queued') badge = `<span class="badge badge-warning">${escapeHtml(j.status)}</span>`;
+          return `
+            <tr>
+              <td><code style="font-size:0.75rem;">${escapeHtml(j.id)}</code><div style="font-size:0.7rem; color:var(--text-muted);">${dt}</div></td>
+              <td><code>${escapeHtml(j.session_id)}</code></td>
+              <td>${escapeHtml(j.recipient)}</td>
+              <td><span class="badge ${j.priority === 'high' ? 'badge-warning' : 'badge-info'}">${escapeHtml(j.priority)}</span></td>
+              <td>${badge}</td>
+              <td style="font-size:0.75rem; max-width:200px; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(j.error_message || j.provider_msg_id || '-')}</td>
+            </tr>
+          `;
+        }).join('');
+      } catch (err) {
+        tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; color:var(--danger); padding:1.5rem;">${escapeHtml(err.message)}</td></tr>`;
+      }
+    }
+
+    async function loadWebhooks() {
+      const epBody = document.getElementById('webhooks-table-body');
+      const delBody = document.getElementById('webhook-deliveries-table-body');
+      if (!epBody) return;
+      try {
+        const [epRes, delRes] = await Promise.all([
+          apiFetch('/api/v1/webhooks').then(r => r.json()),
+          apiFetch('/api/v1/webhooks/deliveries').then(r => r.json())
+        ]);
+        if (epRes.status === 'success' && epRes.data.length > 0) {
+          epBody.innerHTML = epRes.data.map(ep => `
+            <tr>
+              <td style="word-break:break-all; font-size:0.78rem;">${escapeHtml(ep.url)}</td>
+              <td style="font-size:0.72rem; color:var(--text-muted);">${escapeHtml(ep.events)}</td>
+              <td style="text-align:right;"><button class="btn-danger" style="padding:0.25rem 0.55rem; font-size:0.72rem;" onclick="deleteWebhook(${ep.id})">Hapus</button></td>
+            </tr>
+          `).join('');
+        } else {
+          epBody.innerHTML = '<tr><td colspan="3" style="text-align:center; padding:1.5rem; color:var(--text-muted);">Belum ada webhook terdaftar.</td></tr>';
+        }
+        if (delBody) {
+          if (delRes.status === 'success' && delRes.data.length > 0) {
+            delBody.innerHTML = delRes.data.map(d => {
+              const dt = new Date(d.created_at).toLocaleString('id-ID', { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit' });
+              const badge = d.status === 'delivered'
+                ? `<span class="badge badge-success">OK (${d.response_code || 200})</span>`
+                : `<span class="badge badge-danger">Fail (${d.response_code || 'ERR'})</span>`;
+              return `<tr><td><code>${escapeHtml(d.event_type)}</code></td><td>${badge}</td><td style="font-size:0.72rem; color:var(--text-muted);">${dt}</td></tr>`;
+            }).join('');
+          } else {
+            delBody.innerHTML = '<tr><td colspan="3" style="text-align:center; padding:1.5rem; color:var(--text-muted);">Belum ada riwayat pengiriman.</td></tr>';
+          }
+        }
+      } catch (err) {}
+    }
+
+    async function createWebhook() {
+      const urlEl = document.getElementById('webhook-url-input');
+      const eventsEl = document.getElementById('webhook-events-input');
+      const url = urlEl?.value.trim();
+      if (!url) {
+        showToast('Validasi', 'URL webhook wajib diisi.', 'error');
+        return;
+      }
+      try {
+        const response = await apiFetch('/api/v1/webhooks', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url, events: eventsEl?.value.trim() || '' })
+        });
+        const res = await response.json();
+        if (response.ok && res.status === 'success') {
+          urlEl.value = '';
+          showCustomAlert({
+            title: 'Webhook Dibuat (Simpan Secret!)',
+            message: `Signing Secret HMAC-SHA256 Anda (hanya ditampilkan sekali): ${res.data.secret}`,
+            type: 'info'
+          });
+          loadWebhooks();
+        } else {
+          showToast('Gagal', res.message || 'Gagal menambah webhook.', 'error');
+        }
+      } catch (err) {
+        showToast('Error', err.message, 'error');
+      }
+    }
+
+    async function deleteWebhook(id) {
+      try {
+        const response = await apiFetch(`/api/v1/webhooks/${id}`, { method: 'DELETE' });
+        if (response.ok) {
+          showToast('Dihapus', 'Webhook endpoint dihapus.', 'success');
+          loadWebhooks();
+        }
+      } catch (err) {}
+    }
+
+    async function testWebhook() {
+      try {
+        const res = await (await apiFetch('/api/v1/webhooks/test', { method: 'POST' })).json();
+        showToast('Test Ping', res.message || 'Test webhook dikirim.', 'info');
+        setTimeout(loadWebhooks, 1000);
+      } catch (err) {}
+    }
   </script>
 </body>
 </html>

@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
 const sessionManager = require('../sessionManager');
 const db = require('../db');
 
@@ -11,7 +12,7 @@ const JWT_SECRET = process.env.JWT_SECRET || 'supersecretjwtkey';
  * Bearer Token authentication middleware supporting:
  * 1. JWT (Dashboard Client Session)
  * 2. API Key (External Website integrations)
- * 3. Global API Key (Fallback for backward compatibility)
+ * 3. Global API Key (Only if explicitly set in process.env.API_KEY)
  */
 const authenticate = async (req, res, next) => {
   const authHeader = req.headers.authorization;
@@ -28,7 +29,15 @@ const authenticate = async (req, res, next) => {
   // 1. Try to verify as JWT (Dashboard User)
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
-    req.user = { id: decoded.userId, email: decoded.email };
+    const dbUser = await db.getUserById(decoded.userId);
+    if (!dbUser || dbUser.is_active === 0) {
+      return res.status(401).json({
+        status: 'error',
+        message: 'Unauthorized: Account is inactive or no longer exists.'
+      });
+    }
+    req.user = { id: dbUser.id, email: dbUser.email, role: dbUser.role || 'user' };
+    req.authType = 'jwt';
     return next();
   } catch (err) {
     // Fail silently to try next auth method
@@ -38,17 +47,18 @@ const authenticate = async (req, res, next) => {
   try {
     const user = await db.verifyApiKey(token);
     if (user) {
-      req.user = { id: user.id, email: user.email };
+      req.user = { id: user.id, email: user.email, role: user.role || 'user', scopes: user.scopes || '' };
+      req.authType = 'api_key';
       return next();
     }
   } catch (err) {
     console.error('[Auth Middleware] Custom API Key error:', err.message);
   }
 
-  // 3. Fallback to process.env.API_KEY (for backward compatibility)
-  const globalApiKey = process.env.API_KEY || 'supersecretapikey';
-  if (token === globalApiKey) {
-    req.user = { id: 1, email: 'randyfauzi24@gmail.com' };
+  // 3. Legacy fallback ONLY if API_KEY is explicitly configured in environment
+  if (process.env.API_KEY && token === process.env.API_KEY) {
+    req.user = { id: 1, email: process.env.ADMIN_EMAIL || 'randyfauzi24@gmail.com', role: 'admin' };
+    req.authType = 'legacy_global';
     return next();
   }
 
@@ -58,8 +68,54 @@ const authenticate = async (req, res, next) => {
   });
 };
 
-// In-memory rate limiter store (maps userId -> { count, resetTime })
+// In-memory rate limiter stores
 const messageRateLimits = new Map();
+const authRateLimits = new Map();
+
+/**
+ * Auth endpoint rate limiter (15 attempts per 15 minutes per IP)
+ */
+const authRateLimiter = (req, res, next) => {
+  const ip = req.ip || req.headers['x-forwarded-for'] || 'unknown';
+  const now = Date.now();
+  const limit = 15;
+  const windowMs = 15 * 60 * 1000;
+
+  const entry = authRateLimits.get(ip);
+  if (!entry || now > entry.resetTime) {
+    authRateLimits.set(ip, { count: 1, resetTime: now + windowMs });
+    return next();
+  }
+  if (entry.count >= limit) {
+    return res.status(429).json({
+      status: 'error',
+      message: 'Too many authentication attempts. Please try again later.'
+    });
+  }
+  entry.count++;
+  next();
+};
+
+/**
+ * GET /api/v1/health
+ * Liveness & readiness check
+ */
+router.get('/health', (req, res) => {
+  const dbStatus = db.getStatus();
+  const activeSessions = sessionManager.getAllSessionsStatus();
+  const connectedCount = activeSessions.filter(s => s.status === 'connected').length;
+  const healthy = dbStatus.connected;
+
+  return res.status(healthy ? 200 : 503).json({
+    status: healthy ? 'ok' : 'degraded',
+    uptimeSeconds: Math.floor(process.uptime()),
+    database: dbStatus.connected ? 'connected' : 'disconnected',
+    sessions: {
+      total: activeSessions.length,
+      connected: connectedCount
+    }
+  });
+});
 
 /**
  * Message sending rate limiter middleware
@@ -255,8 +311,19 @@ async function runCampaignWorker(campaign, io) {
   }
 
   for (const rec of campaign.recipients) {
+    // Check if campaign was paused or cancelled mid-run
+    const currentState = await db.getCampaignDetails(campaignId);
+    if (!currentState || currentState.status === 'paused' || currentState.status === 'cancelled') {
+      console.log(`[CampaignWorker: ${campaignId}] Stopping worker because campaign status is '${currentState?.status}'.`);
+      if (io) {
+        const list = await db.getCampaigns(userId);
+        const cleanList = list.map(c => ({ ...c, session_id: c.session_id.replace(`${userId}_`, '') }));
+        io.to(`user_${userId}`).emit('all-campaigns', cleanList);
+      }
+      return;
+    }
+
     try {
-      // Call sendMessage (adds task to queue with typing & cool-down)
       await sessionManager.sendMessage(sessionId, rec.phone, campaign.message);
       successCount++;
       await db.updateRecipientStatus(campaignId, rec.phone, 'sent');
@@ -265,30 +332,36 @@ async function runCampaignWorker(campaign, io) {
       await db.updateRecipientStatus(campaignId, rec.phone, 'failed', err.message);
     }
 
+    const totalSent = (campaign.initialSentCount || 0) + successCount;
+    const totalFailed = (campaign.initialFailedCount || 0) + failedCount;
+
     // Update progress counters in DB
-    await db.updateCampaignStatus(campaignId, 'processing', successCount, failedCount);
+    await db.updateCampaignStatus(campaignId, 'processing', totalSent, totalFailed);
 
     // Stream progress update to the dashboard clients
     if (io) {
       io.to(`user_${userId}`).emit('campaign-progress', {
         campaignId,
-        sentCount: successCount,
-        failedCount,
+        sentCount: totalSent,
+        failedCount: totalFailed,
         totalRecipients: campaign.total_recipients,
         status: 'processing'
       });
     }
   }
 
+  const finalSent = (campaign.initialSentCount || 0) + successCount;
+  const finalFailed = (campaign.initialFailedCount || 0) + failedCount;
+
   // Mark campaign completed
-  console.log(`[CampaignWorker: ${campaignId}] Finished. Success: ${successCount} | Failed: ${failedCount}.`);
-  await db.updateCampaignStatus(campaignId, 'completed', successCount, failedCount);
+  console.log(`[CampaignWorker: ${campaignId}] Finished. Success: ${finalSent} | Failed: ${finalFailed}.`);
+  await db.updateCampaignStatus(campaignId, 'completed', finalSent, finalFailed);
   
   if (io) {
     io.to(`user_${userId}`).emit('campaign-progress', {
       campaignId,
-      sentCount: successCount,
-      failedCount,
+      sentCount: finalSent,
+      failedCount: finalFailed,
       totalRecipients: campaign.total_recipients,
       status: 'completed'
     });
@@ -454,6 +527,48 @@ router.get('/broadcasts/:id', authenticate, async (req, res) => {
 });
 
 /**
+ * POST /api/v1/broadcasts/:id/pause | resume | cancel
+ */
+router.post('/broadcasts/:id/:action(pause|resume|cancel)', authenticate, async (req, res) => {
+  const { id, action } = req.params;
+  try {
+    const details = await db.getCampaignDetails(id);
+    if (!details || !details.session_id.startsWith(`${req.user.id}_`)) {
+      return res.status(404).json({ status: 'error', message: 'Campaign not found.' });
+    }
+
+    if (action === 'pause') {
+      await db.updateCampaignControl(id, req.user.id, 'paused');
+      return res.json({ status: 'success', message: 'Campaign paused.' });
+    }
+    if (action === 'cancel') {
+      await db.updateCampaignControl(id, req.user.id, 'cancelled');
+      return res.json({ status: 'success', message: 'Campaign cancelled.' });
+    }
+    if (action === 'resume') {
+      const pending = await db.getPendingCampaignRecipients(id);
+      if (pending.length === 0) {
+        await db.updateCampaignStatus(id, 'completed', details.sent_count, details.failed_count);
+        return res.json({ status: 'success', message: 'All recipients already processed.' });
+      }
+      const io = req.app.get('socketio');
+      const resumedCampaign = {
+        ...details,
+        recipients: pending,
+        initialSentCount: details.sent_count || 0,
+        initialFailedCount: details.failed_count || 0
+      };
+      runCampaignWorker(resumedCampaign, io).catch(err => {
+        console.error(`[API v1] Campaign resume error:`, err.message);
+      });
+      return res.json({ status: 'success', message: `Campaign resumed for ${pending.length} remaining recipients.` });
+    }
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
+  }
+});
+
+/**
  * GET /api/v1/chats
  * Returns active chat threads list for a session.
  */
@@ -514,7 +629,7 @@ router.get('/chats/:phone/messages', authenticate, async (req, res) => {
  * POST /api/v1/auth/register
  * Register new user
  */
-router.post('/auth/register', async (req, res) => {
+router.post('/auth/register', authRateLimiter, async (req, res) => {
   const { email, password } = req.body;
   if (!email || !password) {
     return res.status(400).json({
@@ -522,17 +637,22 @@ router.post('/auth/register', async (req, res) => {
       message: 'Bad Request: "email" and "password" are required.'
     });
   }
+  if (typeof password !== 'string' || password.length < 6) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'Password minimal harus terdiri dari 6 karakter.'
+    });
+  }
 
   try {
     const passwordHash = bcrypt.hashSync(password, 10);
-    const user = await db.createUser(email, passwordHash);
+    const user = await db.createUser(email, passwordHash, 'user');
 
-    // Auto-generate a default API Key for this new user
-    const crypto = require('crypto');
+    // Auto-generate a default API Key for this new user (stored hashed only)
     const defaultKey = 'key_' + crypto.randomBytes(16).toString('hex');
     const keyHash = crypto.createHash('sha256').update(defaultKey).digest('hex');
     const keyPreview = defaultKey.substring(0, 8) + '...' + defaultKey.substring(defaultKey.length - 4);
-    await db.createApiKey(user.id, 'Default API Key', keyHash, keyPreview, defaultKey);
+    await db.createApiKey(user.id, 'Default API Key', keyHash, keyPreview);
 
     return res.status(200).json({
       status: 'success',
@@ -550,7 +670,7 @@ router.post('/auth/register', async (req, res) => {
  * POST /api/v1/auth/login
  * User login
  */
-router.post('/auth/login', async (req, res) => {
+router.post('/auth/login', authRateLimiter, async (req, res) => {
   const { email, password } = req.body;
   if (!email || !password) {
     return res.status(400).json({
@@ -561,7 +681,7 @@ router.post('/auth/login', async (req, res) => {
 
   try {
     const user = await db.getUserByEmail(email);
-    if (!user) {
+    if (!user || user.is_active === 0) {
       return res.status(401).json({
         status: 'error',
         message: 'Unauthorized: Invalid email or password.'
@@ -577,7 +697,7 @@ router.post('/auth/login', async (req, res) => {
     }
 
     const token = jwt.sign(
-      { userId: user.id, email: user.email },
+      { userId: user.id, email: user.email, role: user.role || 'user' },
       JWT_SECRET,
       { expiresIn: '24h' }
     );
@@ -589,7 +709,8 @@ router.post('/auth/login', async (req, res) => {
         token,
         user: {
           id: user.id,
-          email: user.email
+          email: user.email,
+          role: user.role || 'user'
         }
       }
     });
@@ -603,9 +724,9 @@ router.post('/auth/login', async (req, res) => {
 
 /**
  * POST /api/v1/auth/forgot-password
- * Request password reset token and send via WhatsApp
+ * Request password reset token and send via WhatsApp (uniform response, hashed token, redacted history)
  */
-router.post('/auth/forgot-password', async (req, res) => {
+router.post('/auth/forgot-password', authRateLimiter, async (req, res) => {
   const { email } = req.body;
   if (!email) {
     return res.status(400).json({
@@ -614,25 +735,17 @@ router.post('/auth/forgot-password', async (req, res) => {
     });
   }
 
+  const uniformMessage = 'Jika email terdaftar dan terhubung ke nomor WhatsApp aktif, instruksi reset password telah dikirim.';
+
   try {
     const user = await db.getUserByEmail(email);
-    if (!user) {
-      // Return 200 for security reasons (so attackers cannot enumerate emails)
+    if (!user || user.is_active === 0 || !user.phone) {
       return res.status(200).json({
         status: 'success',
-        message: 'Jika email terdaftar, instruksi reset password telah dikirim ke nomor WhatsApp Anda.'
+        message: uniformMessage
       });
     }
 
-    if (!user.phone) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'Gagal mengirim instruksi. Akun Anda belum mendaftarkan nomor telepon (WhatsApp).'
-      });
-    }
-
-    // Generate random 32-byte hex token
-    const crypto = require('crypto');
     const token = crypto.randomBytes(32).toString('hex');
     const expires = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes validity
 
@@ -641,47 +754,47 @@ router.post('/auth/forgot-password', async (req, res) => {
       throw new Error('Gagal menyimpan token reset password.');
     }
 
-    // Get active session ID for sending (e.g. 1_default or matching user)
-    // Find the first connected session for this user
+    // Prefer user's own connected session, else system admin session (1_default) if connected
     let sendSessionId = `${user.id}_default`;
-    const userSessions = sessionManager.getAllSessionsStatus()
-      .filter(s => s.id.startsWith(`${user.id}_`));
-    const connectedSession = userSessions.find(s => s.status === 'connected');
-    if (connectedSession) {
-      sendSessionId = connectedSession.id;
-    } else if (userSessions.length > 0) {
-      sendSessionId = userSessions[0].id;
+    const allSessions = sessionManager.getAllSessionsStatus();
+    const userConnected = allSessions.find(s => s.id.startsWith(`${user.id}_`) && s.status === 'connected');
+    const adminConnected = allSessions.find(s => s.id.startsWith('1_') && s.status === 'connected');
+    if (userConnected) {
+      sendSessionId = userConnected.id;
+    } else if (adminConnected) {
+      sendSessionId = adminConnected.id;
     }
 
-    // Build reset URL using host header (supports localhost or public domain dynamically)
-    const protocol = req.headers['x-forwarded-proto'] || req.protocol;
-    const host = req.headers.host;
-    const resetUrl = `${protocol}://${host}/reset.html?token=${token}`;
+    // Use trusted PUBLIC_BASE_URL from .env if configured; fallback to sanitized host
+    const baseUrl = (process.env.PUBLIC_BASE_URL || `${req.headers['x-forwarded-proto'] || req.protocol}://${req.headers.host}`).replace(/\/+$/, '');
+    const resetUrl = `${baseUrl}/reset.html?token=${token}`;
 
-    const textMessage = `*HANDCAP WhatsApp Gateway*\n\nAnda menerima pesan ini karena Anda (atau seseorang) meminta pengaturan ulang password akun Anda.\n\nSilakan klik tautan di bawah ini untuk mengatur password baru Anda:\n\n👉 ${resetUrl}\n\nTautan ini hanya berlaku selama 15 menit. Jika Anda tidak meminta ini, abaikan pesan ini.`;
+    const textMessage = `*HANDCAP WhatsApp Gateway*\n\nAnda menerima pesan ini karena ada permintaan pengaturan ulang password akun Anda.\n\nSilakan klik tautan berikut untuk mengatur password baru (berlaku 15 menit):\n\n👉 ${resetUrl}\n\nJika Anda tidak meminta ini, abaikan pesan ini.`;
 
-    // Send the message via SessionManager
-    await sessionManager.sendMessage(sendSessionId, user.phone, textMessage, 'high');
+    // Send with high priority & skipChatHistory so sensitive reset token is never stored in chat logs
+    sessionManager.sendMessage(sendSessionId, user.phone, textMessage, 'high', { skipChatHistory: true }).catch(err => {
+      console.error('[Forgot Password WA Send Error]:', err.message);
+    });
 
     return res.status(200).json({
       status: 'success',
-      message: 'Jika email terdaftar, instruksi reset password telah dikirim ke nomor WhatsApp Anda.'
+      message: uniformMessage
     });
 
   } catch (err) {
     console.error('[Forgot Password Error]:', err.message);
     return res.status(500).json({
       status: 'error',
-      message: 'Terjadi kesalahan sistem saat mengirim link reset password.'
+      message: 'Terjadi kesalahan sistem saat memproses permintaan reset password.'
     });
   }
 });
 
 /**
  * POST /api/v1/auth/reset-password
- * Reset user password using token
+ * Reset user password using atomic token consumption
  */
-router.post('/auth/reset-password', async (req, res) => {
+router.post('/auth/reset-password', authRateLimiter, async (req, res) => {
   const { token, newPassword } = req.body;
   if (!token || !newPassword) {
     return res.status(400).json({
@@ -690,7 +803,7 @@ router.post('/auth/reset-password', async (req, res) => {
     });
   }
 
-  if (newPassword.length < 6) {
+  if (typeof newPassword !== 'string' || newPassword.length < 6) {
     return res.status(400).json({
       status: 'error',
       message: 'Password baru minimal harus terdiri dari 6 karakter.'
@@ -698,18 +811,13 @@ router.post('/auth/reset-password', async (req, res) => {
   }
 
   try {
-    const user = await db.getUserByResetToken(token);
-    if (!user) {
+    const passwordHash = bcrypt.hashSync(newPassword, 10);
+    const updated = await db.consumeResetTokenAndUpdatePassword(token, passwordHash);
+    if (!updated) {
       return res.status(400).json({
         status: 'error',
         message: 'Token reset password tidak valid atau telah kedaluwarsa.'
       });
-    }
-
-    const passwordHash = bcrypt.hashSync(newPassword, 10);
-    const success = await db.resetUserPassword(user.id, passwordHash);
-    if (!success) {
-      throw new Error('Gagal memperbarui password di database.');
     }
 
     return res.status(200).json({
@@ -739,9 +847,15 @@ router.get('/auth/me', authenticate, (req, res) => {
   });
 });
 
-// Admin Authorization Middleware
+// Admin Authorization Middleware (Role-based + block API-key-only callers)
 const isAdmin = (req, res, next) => {
-  if (req.user && (req.user.email === 'randyfauzi24@gmail.com' || req.user.id === 1)) {
+  if (req.authType === 'api_key') {
+    return res.status(403).json({
+      status: 'error',
+      message: 'Forbidden: API keys cannot access admin user management.'
+    });
+  }
+  if (req.user && req.user.role === 'admin') {
     return next();
   }
   return res.status(403).json({
@@ -979,11 +1093,11 @@ router.delete('/api-keys/:id', authenticate, async (req, res) => {
 
 /**
  * GET /api/v1/mcp
- * Fetch all registered active MCP clients
+ * Fetch registered active MCP clients scoped to current user
  */
 router.get('/mcp', authenticate, async (req, res) => {
   try {
-    const registries = await db.getMcpRegistries();
+    const registries = await db.getMcpRegistries(req.user.id);
     return res.status(200).json({
       status: 'success',
       data: registries
@@ -998,7 +1112,7 @@ router.get('/mcp', authenticate, async (req, res) => {
 
 /**
  * POST /api/v1/mcp
- * Register a new MCP client website
+ * Register a new MCP client website (tenant-scoped)
  */
 router.post('/mcp', authenticate, async (req, res) => {
   const { projectName, mcpUrl, secretKey, systemInstructions, allowedNumbers } = req.body;
@@ -1010,7 +1124,7 @@ router.post('/mcp', authenticate, async (req, res) => {
   }
 
   try {
-    const newMcp = await db.createMcpRegistry(projectName, mcpUrl, secretKey, systemInstructions || '', allowedNumbers);
+    const newMcp = await db.createMcpRegistry(req.user.id, projectName, mcpUrl, secretKey, systemInstructions || '', allowedNumbers);
     return res.status(201).json({
       status: 'success',
       message: 'MCP server registered successfully.',
@@ -1026,7 +1140,7 @@ router.post('/mcp', authenticate, async (req, res) => {
 
 /**
  * PUT /api/v1/mcp/:id
- * Update an existing MCP client registration
+ * Update an existing MCP client registration (tenant-scoped)
  */
 router.put('/mcp/:id', authenticate, async (req, res) => {
   const { id } = req.params;
@@ -1040,7 +1154,7 @@ router.put('/mcp/:id', authenticate, async (req, res) => {
   }
 
   try {
-    const success = await db.updateMcpRegistry(id, projectName, mcpUrl, secretKey, systemInstructions, isActive, allowedNumbers);
+    const success = await db.updateMcpRegistry(id, req.user.id, projectName, mcpUrl, secretKey, systemInstructions, isActive, allowedNumbers);
     if (success) {
       return res.status(200).json({
         status: 'success',
@@ -1061,12 +1175,12 @@ router.put('/mcp/:id', authenticate, async (req, res) => {
 
 /**
  * DELETE /api/v1/mcp/:id
- * Soft delete an MCP client registration
+ * Soft delete an MCP client registration (tenant-scoped)
  */
 router.delete('/mcp/:id', authenticate, async (req, res) => {
   const { id } = req.params;
   try {
-    const success = await db.deleteMcpRegistry(id);
+    const success = await db.deleteMcpRegistry(id, req.user.id);
     if (success) {
       return res.status(200).json({
         status: 'success',
@@ -1082,6 +1196,171 @@ router.delete('/mcp/:id', authenticate, async (req, res) => {
       status: 'error',
       message: err.message
     });
+  }
+});
+
+// =========================================================
+// API V2: PERSISTENT MESSAGES WITH IDEMPOTENCY & DELIVERY LOGS
+// =========================================================
+
+/**
+ * POST /api/v2/messages
+ * Enqueues a persistent message job with Idempotency-Key support (HTTP 202)
+ */
+router.post('/messages', authenticate, messageRateLimiter, async (req, res) => {
+  const { phone, message, session, priority, otp } = req.body;
+  const idempotencyKey = req.headers['idempotency-key'] || req.body.idempotencyKey || null;
+  const userSessionId = session || 'default';
+  const sessionId = `${req.user.id}_${userSessionId}`;
+
+  if (!phone || typeof phone !== 'string') {
+    return res.status(400).json({ status: 'error', message: '"phone" is required and must be a string.' });
+  }
+  if (!message || typeof message !== 'string') {
+    return res.status(400).json({ status: 'error', message: '"message" is required and must be a string.' });
+  }
+
+  const cleanPhone = sessionManager.formatPhoneNumber(phone);
+  if (cleanPhone.length < 8) {
+    return res.status(400).json({ status: 'error', message: 'Invalid phone number format.' });
+  }
+
+  try {
+    const priorityLevel = (priority === 'high' || otp === true) ? 'high' : 'normal';
+    const result = await sessionManager.sendMessage(sessionId, cleanPhone, message, priorityLevel, {
+      idempotencyKey,
+      asyncQueue: true
+    });
+
+    if (result.deduplicated && result.job && result.job.message !== message) {
+      return res.status(409).json({
+        status: 'error',
+        message: 'Conflict: Idempotency-Key already used with a different message payload.'
+      });
+    }
+
+    return res.status(202).json({
+      status: 'success',
+      message: result.deduplicated ? 'Idempotent replay: existing job returned.' : 'Message accepted into persistent queue.',
+      data: {
+        jobId: result.jobId || result?.key?.id,
+        recipient: cleanPhone,
+        status: result.status || 'queued',
+        deduplicated: !!result.deduplicated
+      }
+    });
+  } catch (err) {
+    return res.status(400).json({ status: 'error', message: err.message });
+  }
+});
+
+/**
+ * GET /api/v2/messages/:id
+ * Get persistent message job status
+ */
+router.get('/messages/:id', authenticate, async (req, res) => {
+  try {
+    const job = await db.getMessageJobById(req.params.id, req.user.id);
+    if (!job) {
+      return res.status(404).json({ status: 'error', message: 'Message job not found.' });
+    }
+    return res.json({
+      status: 'success',
+      data: {
+        ...job,
+        session_id: job.session_id.replace(`${req.user.id}_`, '')
+      }
+    });
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
+  }
+});
+
+/**
+ * GET /api/v1/jobs
+ * List recent persistent message jobs for Delivery Logs dashboard
+ */
+router.get('/jobs', authenticate, async (req, res) => {
+  try {
+    const { status, limit } = req.query;
+    const jobs = await db.getMessageJobs(req.user.id, status || null, limit || 50);
+    const cleanJobs = jobs.map(j => ({
+      ...j,
+      session_id: j.session_id.replace(`${req.user.id}_`, '')
+    }));
+    return res.json({ status: 'success', data: cleanJobs });
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
+  }
+});
+
+// =========================================================
+// WORKSPACE WEBHOOKS ENDPOINTS
+// =========================================================
+
+router.get('/webhooks', authenticate, async (req, res) => {
+  try {
+    const endpoints = await db.getWebhookEndpoints(req.user.id);
+    return res.json({ status: 'success', data: endpoints });
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
+  }
+});
+
+router.post('/webhooks', authenticate, async (req, res) => {
+  const { url, secret, events } = req.body;
+  if (!url || typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
+    return res.status(400).json({ status: 'error', message: 'Valid http/https webhook URL is required.' });
+  }
+  try {
+    const webhookSecret = (secret && secret.trim()) ? secret.trim() : ('whsec_' + crypto.randomBytes(16).toString('hex'));
+    const created = await db.createWebhookEndpoint(
+      req.user.id,
+      url.trim(),
+      webhookSecret,
+      events || 'session.update,message.status,message.inbound'
+    );
+    return res.status(201).json({
+      status: 'success',
+      message: 'Webhook endpoint created.',
+      data: { ...created, secret: webhookSecret }
+    });
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
+  }
+});
+
+router.delete('/webhooks/:id', authenticate, async (req, res) => {
+  try {
+    const deleted = await db.deleteWebhookEndpoint(req.params.id, req.user.id);
+    if (!deleted) {
+      return res.status(404).json({ status: 'error', message: 'Webhook endpoint not found.' });
+    }
+    return res.json({ status: 'success', message: 'Webhook endpoint deleted.' });
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
+  }
+});
+
+router.get('/webhooks/deliveries', authenticate, async (req, res) => {
+  try {
+    const deliveries = await db.getWebhookDeliveries(req.user.id, 30);
+    return res.json({ status: 'success', data: deliveries });
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
+  }
+});
+
+router.post('/webhooks/test', authenticate, async (req, res) => {
+  try {
+    await sessionManager.dispatchWebhook(req.user.id, 'webhook.test', {
+      message: 'HANDCAP Webhook Ping Test',
+      triggeredBy: req.user.email,
+      timestamp: new Date().toISOString()
+    });
+    return res.json({ status: 'success', message: 'Test webhook dispatched. Check delivery logs.' });
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
   }
 });
 

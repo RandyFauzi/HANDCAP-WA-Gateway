@@ -61,6 +61,17 @@ async function connectDb() {
           await pool.query("ALTER TABLE users ADD COLUMN reset_expires TIMESTAMP NULL AFTER reset_token");
           console.log("Migration: Added reset_token and reset_expires columns to users table.");
         }
+        const [roleCol] = await pool.query("SHOW COLUMNS FROM users LIKE 'role'");
+        if (roleCol.length === 0) {
+          await pool.query("ALTER TABLE users ADD COLUMN role VARCHAR(20) NOT NULL DEFAULT 'user' AFTER phone");
+          await pool.query("UPDATE users SET role = 'admin' WHERE id = 1 OR email = 'randyfauzi24@gmail.com'");
+          console.log("Migration: Added role column to users table.");
+        }
+        const [activeCol] = await pool.query("SHOW COLUMNS FROM users LIKE 'is_active'");
+        if (activeCol.length === 0) {
+          await pool.query("ALTER TABLE users ADD COLUMN is_active TINYINT(1) NOT NULL DEFAULT 1 AFTER role");
+          console.log("Migration: Added is_active column to users table.");
+        }
       } catch (err) {
         console.warn("Migration warning: failed to add users helper columns:", err.message);
       }
@@ -73,20 +84,35 @@ async function connectDb() {
           key_preview VARCHAR(100),
           key_value VARCHAR(100),
           name VARCHAR(100) NOT NULL,
+          scopes VARCHAR(255) NOT NULL DEFAULT 'messages:send,sessions:read,chats:read',
+          last_used_at TIMESTAMP NULL DEFAULT NULL,
+          revoked_at TIMESTAMP NULL DEFAULT NULL,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
       `);
 
-      // Migration: Add key_value column if it doesn't exist
+      // Migration: Add key_value, scopes, last_used_at, revoked_at columns if missing
       try {
         const [cols] = await pool.query("SHOW COLUMNS FROM api_keys LIKE 'key_value'");
         if (cols.length === 0) {
           await pool.query("ALTER TABLE api_keys ADD COLUMN key_value VARCHAR(100) NULL AFTER key_preview");
           console.log("Migration: Added key_value column to api_keys table.");
         }
+        const [scopeCols] = await pool.query("SHOW COLUMNS FROM api_keys LIKE 'scopes'");
+        if (scopeCols.length === 0) {
+          await pool.query("ALTER TABLE api_keys ADD COLUMN scopes VARCHAR(255) NOT NULL DEFAULT 'messages:send,sessions:read,chats:read' AFTER name");
+        }
+        const [lastUsedCols] = await pool.query("SHOW COLUMNS FROM api_keys LIKE 'last_used_at'");
+        if (lastUsedCols.length === 0) {
+          await pool.query("ALTER TABLE api_keys ADD COLUMN last_used_at TIMESTAMP NULL DEFAULT NULL AFTER scopes");
+        }
+        const [revokedCols] = await pool.query("SHOW COLUMNS FROM api_keys LIKE 'revoked_at'");
+        if (revokedCols.length === 0) {
+          await pool.query("ALTER TABLE api_keys ADD COLUMN revoked_at TIMESTAMP NULL DEFAULT NULL AFTER last_used_at");
+        }
       } catch (err) {
-        console.warn("Migration warning: failed to check/add key_value column:", err.message);
+        console.warn("Migration warning: failed to check/add api_keys columns:", err.message);
       }
 
       await pool.query(`
@@ -145,6 +171,7 @@ async function connectDb() {
       await pool.query(`
         CREATE TABLE IF NOT EXISTS mcp_registry (
           id INT AUTO_INCREMENT PRIMARY KEY,
+          user_id INT NULL,
           project_name VARCHAR(100) NOT NULL,
           mcp_url VARCHAR(255) NOT NULL,
           secret_key VARCHAR(255) NOT NULL,
@@ -153,62 +180,114 @@ async function connectDb() {
           is_active TINYINT(1) NOT NULL DEFAULT 1,
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          deleted_at TIMESTAMP NULL DEFAULT NULL
+          deleted_at TIMESTAMP NULL DEFAULT NULL,
+          INDEX idx_mcp_user (user_id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
       `);
 
-      // Migration: Add allowed_numbers column to mcp_registry
+      // Migration: Add allowed_numbers & user_id columns to mcp_registry
       try {
         const [mcpCols] = await pool.query("SHOW COLUMNS FROM mcp_registry LIKE 'allowed_numbers'");
         if (mcpCols.length === 0) {
           await pool.query("ALTER TABLE mcp_registry ADD COLUMN allowed_numbers TEXT NULL AFTER system_instructions");
           console.log("Migration: Added allowed_numbers column to mcp_registry table.");
         }
+        const [mcpUserCols] = await pool.query("SHOW COLUMNS FROM mcp_registry LIKE 'user_id'");
+        if (mcpUserCols.length === 0) {
+          await pool.query("ALTER TABLE mcp_registry ADD COLUMN user_id INT NULL AFTER id");
+          await pool.query("UPDATE mcp_registry SET user_id = 1 WHERE user_id IS NULL");
+          console.log("Migration: Added user_id column to mcp_registry table.");
+        }
       } catch (err) {
-        console.warn("Migration warning: failed to check/add allowed_numbers column:", err.message);
+        console.warn("Migration warning: failed to check/add mcp_registry columns:", err.message);
       }
 
-      console.log('Database tables initialized (users, api_keys, sent_messages, campaigns, campaign_recipients, chat_messages, mcp_registry).');
+      // Persistent Message Jobs (Queue & Idempotency)
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS message_jobs (
+          id VARCHAR(64) PRIMARY KEY,
+          user_id INT NOT NULL,
+          session_id VARCHAR(50) NOT NULL,
+          recipient VARCHAR(50) NOT NULL,
+          message TEXT NOT NULL,
+          priority VARCHAR(10) NOT NULL DEFAULT 'normal',
+          status VARCHAR(20) NOT NULL DEFAULT 'queued',
+          idempotency_key VARCHAR(128) NULL,
+          provider_msg_id VARCHAR(128) NULL,
+          attempt_count INT NOT NULL DEFAULT 0,
+          max_attempts INT NOT NULL DEFAULT 3,
+          error_message TEXT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          UNIQUE KEY uq_user_idempotency (user_id, idempotency_key),
+          INDEX idx_session_status (session_id, status),
+          INDEX idx_user_created (user_id, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+      `);
 
-      // Seed main admin user if not exists
-      const email = 'randyfauzi24@gmail.com';
-      const defaultPhone = '08123456789'; // Default sample phone, user can change later
+      // Per-workspace Webhook Endpoints & Delivery Logs
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS webhook_endpoints (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          user_id INT NOT NULL,
+          url VARCHAR(500) NOT NULL,
+          secret VARCHAR(128) NOT NULL,
+          events VARCHAR(255) NOT NULL DEFAULT 'session.update,message.status,message.inbound',
+          is_active TINYINT(1) NOT NULL DEFAULT 1,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          INDEX idx_webhook_user (user_id),
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+      `);
+
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS webhook_deliveries (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          endpoint_id INT NOT NULL,
+          user_id INT NOT NULL,
+          event_type VARCHAR(64) NOT NULL,
+          payload JSON NULL,
+          status VARCHAR(20) NOT NULL DEFAULT 'pending',
+          response_code INT NULL,
+          error_message TEXT NULL,
+          attempt_count INT NOT NULL DEFAULT 1,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          INDEX idx_wd_user (user_id, created_at),
+          FOREIGN KEY (endpoint_id) REFERENCES webhook_endpoints(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+      `);
+
+      console.log('Database tables initialized (users, api_keys, sent_messages, campaigns, campaign_recipients, chat_messages, mcp_registry, message_jobs, webhook_endpoints, webhook_deliveries).');
+
+      // Seed main admin user if not exists (only when DB is empty; use env if provided)
+      const email = process.env.ADMIN_EMAIL || 'randyfauzi24@gmail.com';
+      const defaultPhone = process.env.ADMIN_PHONE || '08123456789';
       const [rows] = await pool.query('SELECT id FROM users WHERE email = ?', [email]);
       if (rows.length === 0) {
-        const passwordHash = bcrypt.hashSync('password', 10);
-        await pool.query('INSERT INTO users (email, password_hash, phone) VALUES (?, ?, ?)', [email, passwordHash, defaultPhone]);
+        const initialPassword = process.env.ADMIN_PASSWORD || 'password';
+        const passwordHash = bcrypt.hashSync(initialPassword, 10);
+        await pool.query('INSERT INTO users (email, password_hash, phone, role) VALUES (?, ?, ?, ?)', [email, passwordHash, defaultPhone, 'admin']);
         const [newUser] = await pool.query('SELECT id FROM users WHERE email = ?', [email]);
         const userId = newUser[0].id;
-        console.log(`[Database Seed] Main user ${email} seeded successfully with phone.`);
+        console.log(`[Database Seed] Main admin ${email} seeded successfully.`);
 
-        const defaultApiKey = 'supersecretapikey';
+        const defaultApiKey = process.env.API_KEY || ('key_' + crypto.randomBytes(16).toString('hex'));
         const defaultHash = crypto.createHash('sha256').update(defaultApiKey).digest('hex');
+        const defaultPreview = defaultApiKey.substring(0, 8) + '...' + defaultApiKey.substring(Math.max(0, defaultApiKey.length - 4));
         await pool.query(
-          'INSERT INTO api_keys (user_id, key_hash, key_preview, key_value, name) VALUES (?, ?, ?, ?, ?)',
-          [userId, defaultHash, defaultApiKey, defaultApiKey, 'Default API Key']
+          'INSERT INTO api_keys (user_id, key_hash, key_preview, key_value, name, scopes) VALUES (?, ?, ?, NULL, ?, ?)',
+          [userId, defaultHash, defaultPreview, 'Default API Key', 'messages:send,sessions:read,chats:read']
         );
         console.log(`[Database Seed] Default API Key seeded for ${email}.`);
       } else {
-        // Migration: If main admin exists but phone is NULL, update it
-        await pool.query('UPDATE users SET phone = COALESCE(phone, ?) WHERE email = ?', [defaultPhone, email]);
+        await pool.query('UPDATE users SET phone = COALESCE(phone, ?), role = ? WHERE email = ?', [defaultPhone, 'admin', email]);
       }
 
-      // Migration: For any existing API Keys where key_value is NULL,
-      // generate a new API key so the user can show/hide and copy it.
-      const [nullKeys] = await pool.query("SELECT id FROM api_keys WHERE key_value IS NULL OR key_value = '' OR key_value = 'null'");
-      if (nullKeys.length > 0) {
-        console.log(`[Database Migration] Found ${nullKeys.length} API keys without plain-text values. Regenerating...`);
-        for (const k of nullKeys) {
-          const randomKey = 'key_' + crypto.randomBytes(16).toString('hex');
-          const keyHash = crypto.createHash('sha256').update(randomKey).digest('hex');
-          const keyPreview = randomKey.substring(0, 8) + '...' + randomKey.substring(randomKey.length - 4);
-          await pool.query(
-            "UPDATE api_keys SET key_hash = ?, key_preview = ?, key_value = ? WHERE id = ?",
-            [keyHash, keyPreview, randomKey, k.id]
-          );
-        }
-        console.log("[Database Migration] All old API keys upgraded successfully.");
-      }
+      // Security cleanup: redact any legacy plain-text key_value stored in DB
+      try {
+        await pool.query("UPDATE api_keys SET key_value = NULL WHERE key_value IS NOT NULL");
+      } catch (e) {}
 
     return true;
   } catch (err) {
@@ -352,15 +431,41 @@ async function getCampaigns(userId) {
   if (!pool || !isConnected) throw new Error("Database not connected.");
 
   try {
+    const prefix = `${userId}_`;
     const [rows] = await pool.query(
-      'SELECT * FROM campaigns WHERE session_id LIKE ? ORDER BY created_at DESC',
-      [`${userId}_%`]
+      'SELECT * FROM campaigns WHERE LEFT(session_id, CHAR_LENGTH(?)) = ? ORDER BY created_at DESC',
+      [prefix, prefix]
     );
     return rows;
   } catch (err) {
     console.error('Failed to query campaigns:', err.message);
     return [];
   }
+}
+
+/**
+ * Update campaign control status (pause, resume, cancel)
+ */
+async function updateCampaignControl(campaignId, userId, newStatus) {
+  if (!pool || !isConnected) throw new Error("Database not connected.");
+  const prefix = `${userId}_`;
+  const [res] = await pool.query(
+    'UPDATE campaigns SET status = ? WHERE id = ? AND LEFT(session_id, CHAR_LENGTH(?)) = ?',
+    [newStatus, parseInt(campaignId), prefix, prefix]
+  );
+  return res.affectedRows > 0;
+}
+
+/**
+ * Get pending recipients for resuming a campaign
+ */
+async function getPendingCampaignRecipients(campaignId) {
+  if (!pool || !isConnected) throw new Error("Database not connected.");
+  const [rows] = await pool.query(
+    "SELECT * FROM campaign_recipients WHERE campaign_id = ? AND status = 'pending' ORDER BY id ASC",
+    [parseInt(campaignId)]
+  );
+  return rows;
 }
 
 /**
@@ -429,19 +534,18 @@ async function getChats(sessionId) {
   if (!pool || !isConnected) throw new Error("Database not connected.");
 
   try {
-    // MySQL-compatible latest-per-group query
+    // MySQL-compatible latest-per-group query with MAX(id) tie-breaker
     const [rows] = await pool.query(`
       SELECT c.phone, c.message, c.from_me, c.created_at
       FROM chat_messages c
       INNER JOIN (
-        SELECT phone, MAX(created_at) AS max_ts
+        SELECT MAX(id) AS max_id
         FROM chat_messages
         WHERE session_id = ?
         GROUP BY phone
-      ) latest ON c.phone = latest.phone AND c.created_at = latest.max_ts
-      WHERE c.session_id = ?
-      ORDER BY c.created_at DESC
-    `, [sessionId, sessionId]);
+      ) latest ON c.id = latest.max_id
+      ORDER BY c.id DESC
+    `, [sessionId]);
     return rows;
   } catch (err) {
     console.error('Failed to query active chats:', err.message);
@@ -452,13 +556,14 @@ async function getChats(sessionId) {
 /**
  * Get message history for a specific conversation
  */
-async function getChatMessages(sessionId, phone) {
+async function getChatMessages(sessionId, phone, limit = 100) {
   if (!pool || !isConnected) throw new Error("Database not connected.");
 
   try {
+    const safeLimit = Math.min(Math.max(parseInt(limit) || 100, 1), 500);
     const [rows] = await pool.query(
-      'SELECT * FROM chat_messages WHERE session_id = ? AND phone = ? ORDER BY created_at ASC',
-      [sessionId, phone]
+      'SELECT * FROM (SELECT * FROM chat_messages WHERE session_id = ? AND phone = ? ORDER BY id DESC LIMIT ?) sub ORDER BY id ASC',
+      [sessionId, phone, safeLimit]
     );
     return rows;
   } catch (err) {
@@ -471,14 +576,14 @@ async function getChatMessages(sessionId, phone) {
 // USER MANAGEMENT
 // =========================================================
 
-async function createUser(email, passwordHash) {
+async function createUser(email, passwordHash, role = 'user') {
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
     await pool.query(
-      'INSERT INTO users (email, password_hash) VALUES (?, ?)',
-      [email, passwordHash]
+      'INSERT INTO users (email, password_hash, role) VALUES (?, ?, ?)',
+      [email, passwordHash, role]
     );
-    const [rows] = await pool.query('SELECT id, email, created_at FROM users WHERE email = ?', [email]);
+    const [rows] = await pool.query('SELECT id, email, role, is_active, created_at FROM users WHERE email = ?', [email]);
     return rows[0];
   } catch (err) {
     if (err.code === 'ER_DUP_ENTRY') {
@@ -503,7 +608,7 @@ async function getUserById(id) {
   const uid = parseInt(id);
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
-    const [rows] = await pool.query('SELECT id, email, created_at FROM users WHERE id = ?', [uid]);
+    const [rows] = await pool.query('SELECT id, email, phone, role, is_active, created_at FROM users WHERE id = ?', [uid]);
     return rows[0] || null;
   } catch (err) {
     console.error('Failed to get user by id:', err.message);
@@ -514,7 +619,7 @@ async function getUserById(id) {
 async function getAllUsers() {
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
-    const [rows] = await pool.query('SELECT id, email, created_at FROM users ORDER BY id ASC');
+    const [rows] = await pool.query('SELECT id, email, phone, role, is_active, created_at FROM users ORDER BY id ASC');
     return rows;
   } catch (err) {
     console.error('Failed to get all users:', err.message);
@@ -522,16 +627,27 @@ async function getAllUsers() {
   }
 }
 
-async function updateUser(userId, email, passwordHash = null) {
+async function updateUser(userId, email, passwordHash = null, role = null, isActive = null) {
   const uid = parseInt(userId);
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
+    const updates = ['email = ?'];
+    const params = [email];
     if (passwordHash) {
-      await pool.query('UPDATE users SET email = ?, password_hash = ? WHERE id = ?', [email, passwordHash, uid]);
-    } else {
-      await pool.query('UPDATE users SET email = ? WHERE id = ?', [email, uid]);
+      updates.push('password_hash = ?');
+      params.push(passwordHash);
     }
-    const [rows] = await pool.query('SELECT id, email, created_at FROM users WHERE id = ?', [uid]);
+    if (role !== null) {
+      updates.push('role = ?');
+      params.push(role);
+    }
+    if (isActive !== null) {
+      updates.push('is_active = ?');
+      params.push(isActive ? 1 : 0);
+    }
+    params.push(uid);
+    await pool.query(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`, params);
+    const [rows] = await pool.query('SELECT id, email, phone, role, is_active, created_at FROM users WHERE id = ?', [uid]);
     if (rows.length === 0) throw new Error('User not found.');
     return rows[0];
   } catch (err) {
@@ -564,7 +680,7 @@ async function getApiKeys(userId) {
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
     const [rows] = await pool.query(
-      'SELECT id, name, key_preview, key_value, created_at FROM api_keys WHERE user_id = ? ORDER BY created_at DESC',
+      'SELECT id, name, key_preview, scopes, last_used_at, created_at FROM api_keys WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC',
       [uid]
     );
     return rows;
@@ -574,15 +690,15 @@ async function getApiKeys(userId) {
   }
 }
 
-async function createApiKey(userId, name, keyHash, keyPreview, keyValue = null) {
+async function createApiKey(userId, name, keyHash, keyPreview, keyValue = null, scopes = 'messages:send,sessions:read,chats:read') {
   const uid = parseInt(userId);
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
     await pool.query(
-      'INSERT INTO api_keys (user_id, name, key_hash, key_preview, key_value) VALUES (?, ?, ?, ?, ?)',
-      [uid, name, keyHash, keyPreview, keyValue]
+      'INSERT INTO api_keys (user_id, name, key_hash, key_preview, key_value, scopes) VALUES (?, ?, ?, ?, NULL, ?)',
+      [uid, name, keyHash, keyPreview, scopes]
     );
-    const [rows] = await pool.query('SELECT id, name, key_preview, key_value, created_at FROM api_keys WHERE key_hash = ?', [keyHash]);
+    const [rows] = await pool.query('SELECT id, name, key_preview, scopes, created_at FROM api_keys WHERE key_hash = ?', [keyHash]);
     return rows[0];
   } catch (err) {
     console.error('Failed to create API key:', err.message);
@@ -595,10 +711,10 @@ async function deleteApiKey(userId, keyId) {
   const kid = parseInt(keyId);
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
-    const [res] = await pool.query('DELETE FROM api_keys WHERE id = ? AND user_id = ?', [kid, uid]);
+    const [res] = await pool.query('UPDATE api_keys SET revoked_at = NOW() WHERE id = ? AND user_id = ? AND revoked_at IS NULL', [kid, uid]);
     return res.affectedRows > 0;
   } catch (err) {
-    console.error('Failed to delete API key:', err.message);
+    console.error('Failed to revoke API key:', err.message);
     return false;
   }
 }
@@ -608,9 +724,12 @@ async function verifyApiKey(rawKey) {
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
     const [rows] = await pool.query(
-      'SELECT u.id, u.email FROM api_keys ak JOIN users u ON ak.user_id = u.id WHERE ak.key_hash = ?',
+      'SELECT ak.id as key_id, ak.scopes, u.id, u.email, u.role, u.is_active FROM api_keys ak JOIN users u ON ak.user_id = u.id WHERE ak.key_hash = ? AND ak.revoked_at IS NULL AND u.is_active = 1',
       [keyHash]
     );
+    if (rows[0]) {
+      pool.query('UPDATE api_keys SET last_used_at = NOW() WHERE id = ?', [rows[0].key_id]).catch(() => {});
+    }
     return rows[0] || null;
   } catch (err) {
     console.error('Failed to verify API key:', err.message);
@@ -618,12 +737,13 @@ async function verifyApiKey(rawKey) {
   }
 }
 
-async function setResetToken(email, token, expires) {
+async function setResetToken(email, rawToken, expires) {
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
     const [res] = await pool.query(
-      'UPDATE users SET reset_token = ?, reset_expires = ? WHERE email = ?',
-      [token, expires, email]
+      'UPDATE users SET reset_token = ?, reset_expires = ? WHERE email = ? AND is_active = 1',
+      [tokenHash, expires, email]
     );
     return res.affectedRows > 0;
   } catch (err) {
@@ -632,17 +752,33 @@ async function setResetToken(email, token, expires) {
   }
 }
 
-async function getUserByResetToken(token) {
+async function getUserByResetToken(rawToken) {
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
     const [rows] = await pool.query(
-      'SELECT * FROM users WHERE reset_token = ? AND reset_expires > NOW()',
-      [token]
+      'SELECT * FROM users WHERE reset_token = ? AND reset_expires > NOW() AND is_active = 1',
+      [tokenHash]
     );
     return rows[0] || null;
   } catch (err) {
     console.error('Failed to get user by reset token:', err.message);
     return null;
+  }
+}
+
+async function consumeResetTokenAndUpdatePassword(rawToken, passwordHash) {
+  if (!pool || !isConnected) throw new Error("Database not connected.");
+  try {
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const [res] = await pool.query(
+      'UPDATE users SET password_hash = ?, reset_token = NULL, reset_expires = NULL WHERE reset_token = ? AND reset_expires > NOW() AND is_active = 1',
+      [passwordHash, tokenHash]
+    );
+    return res.affectedRows > 0;
+  } catch (err) {
+    console.error('Failed to consume reset token:', err.message);
+    return false;
   }
 }
 
@@ -662,14 +798,21 @@ async function resetUserPassword(userId, passwordHash) {
 }
 
 // =========================================================
-// MCP REGISTRY MANAGEMENT (Central AI Hub)
+// MCP REGISTRY MANAGEMENT (Central AI Hub - Tenant Scoped)
 // =========================================================
 
-async function getMcpRegistries() {
+async function getMcpRegistries(userId = null) {
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
+    if (userId !== null) {
+      const [rows] = await pool.query(
+        'SELECT id, user_id, project_name, mcp_url, secret_key, system_instructions, allowed_numbers, is_active, created_at, updated_at FROM mcp_registry WHERE deleted_at IS NULL AND user_id = ? ORDER BY created_at DESC',
+        [parseInt(userId)]
+      );
+      return rows;
+    }
     const [rows] = await pool.query(
-      'SELECT id, project_name, mcp_url, secret_key, system_instructions, allowed_numbers, is_active, created_at, updated_at FROM mcp_registry WHERE deleted_at IS NULL ORDER BY created_at DESC'
+      'SELECT id, user_id, project_name, mcp_url, secret_key, system_instructions, allowed_numbers, is_active, created_at, updated_at FROM mcp_registry WHERE deleted_at IS NULL ORDER BY created_at DESC'
     );
     return rows;
   } catch (err) {
@@ -678,16 +821,17 @@ async function getMcpRegistries() {
   }
 }
 
-async function createMcpRegistry(projectName, mcpUrl, secretKey, systemInstructions = '', allowedNumbers = null) {
+async function createMcpRegistry(userId, projectName, mcpUrl, secretKey, systemInstructions = '', allowedNumbers = null) {
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
-    await pool.query(
-      'INSERT INTO mcp_registry (project_name, mcp_url, secret_key, system_instructions, allowed_numbers) VALUES (?, ?, ?, ?, ?)',
-      [projectName, mcpUrl, secretKey, systemInstructions, allowedNumbers]
+    const uid = parseInt(userId);
+    const [insertRes] = await pool.query(
+      'INSERT INTO mcp_registry (user_id, project_name, mcp_url, secret_key, system_instructions, allowed_numbers) VALUES (?, ?, ?, ?, ?, ?)',
+      [uid, projectName, mcpUrl, secretKey, systemInstructions, allowedNumbers]
     );
     const [rows] = await pool.query(
-      'SELECT * FROM mcp_registry WHERE project_name = ? AND mcp_url = ? ORDER BY id DESC LIMIT 1',
-      [projectName, mcpUrl]
+      'SELECT * FROM mcp_registry WHERE id = ?',
+      [insertRes.insertId]
     );
     return rows[0];
   } catch (err) {
@@ -696,14 +840,15 @@ async function createMcpRegistry(projectName, mcpUrl, secretKey, systemInstructi
   }
 }
 
-async function updateMcpRegistry(id, projectName, mcpUrl, secretKey, systemInstructions, isActive, allowedNumbers = null) {
+async function updateMcpRegistry(id, userId, projectName, mcpUrl, secretKey, systemInstructions, isActive, allowedNumbers = null) {
   const rid = parseInt(id);
+  const uid = parseInt(userId);
   const activeStatus = isActive ? 1 : 0;
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
     const [res] = await pool.query(
-      'UPDATE mcp_registry SET project_name = ?, mcp_url = ?, secret_key = ?, system_instructions = ?, allowed_numbers = ?, is_active = ? WHERE id = ?',
-      [projectName, mcpUrl, secretKey, systemInstructions, allowedNumbers, activeStatus, rid]
+      'UPDATE mcp_registry SET project_name = ?, mcp_url = ?, secret_key = ?, system_instructions = ?, allowed_numbers = ?, is_active = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL',
+      [projectName, mcpUrl, secretKey, systemInstructions, allowedNumbers, activeStatus, rid, uid]
     );
     return res.affectedRows > 0;
   } catch (err) {
@@ -712,14 +857,14 @@ async function updateMcpRegistry(id, projectName, mcpUrl, secretKey, systemInstr
   }
 }
 
-async function deleteMcpRegistry(id) {
+async function deleteMcpRegistry(id, userId) {
   const rid = parseInt(id);
+  const uid = parseInt(userId);
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
-    // ATURAN MUTLAK: Gunakan SoftDeletes, DILARANG KERAS menggunakan hard delete!
     const [res] = await pool.query(
-      'UPDATE mcp_registry SET deleted_at = NOW() WHERE id = ?',
-      [rid]
+      'UPDATE mcp_registry SET deleted_at = NOW() WHERE id = ? AND user_id = ?',
+      [rid, uid]
     );
     return res.affectedRows > 0;
   } catch (err) {
@@ -728,12 +873,169 @@ async function deleteMcpRegistry(id) {
   }
 }
 
+// =========================================================
+// PERSISTENT MESSAGE JOBS (Queue & Idempotency)
+// =========================================================
+
+async function createMessageJob({ id, userId, sessionId, recipient, message, priority = 'normal', idempotencyKey = null }) {
+  if (!pool || !isConnected) throw new Error("Database not connected.");
+  if (idempotencyKey) {
+    const [existing] = await pool.query(
+      'SELECT * FROM message_jobs WHERE user_id = ? AND idempotency_key = ?',
+      [parseInt(userId), idempotencyKey]
+    );
+    if (existing.length > 0) {
+      return { job: existing[0], deduplicated: true };
+    }
+  }
+  await pool.query(
+    'INSERT INTO message_jobs (id, user_id, session_id, recipient, message, priority, status, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    [id, parseInt(userId), sessionId, recipient, message, priority, 'queued', idempotencyKey]
+  );
+  const [rows] = await pool.query('SELECT * FROM message_jobs WHERE id = ?', [id]);
+  return { job: rows[0], deduplicated: false };
+}
+
+async function updateMessageJobStatus(jobId, status, providerMsgId = null, errorMessage = null, incrementAttempt = false) {
+  if (!pool || !isConnected) return false;
+  try {
+    const attemptSql = incrementAttempt ? ', attempt_count = attempt_count + 1' : '';
+    await pool.query(
+      `UPDATE message_jobs SET status = ?, provider_msg_id = COALESCE(?, provider_msg_id), error_message = ?${attemptSql} WHERE id = ?`,
+      [status, providerMsgId, errorMessage, jobId]
+    );
+    return true;
+  } catch (err) {
+    console.error(`Failed to update message job ${jobId}:`, err.message);
+    return false;
+  }
+}
+
+async function getPendingMessageJobs(sessionId) {
+  if (!pool || !isConnected) return [];
+  try {
+    const [rows] = await pool.query(
+      "SELECT * FROM message_jobs WHERE session_id = ? AND status IN ('queued', 'processing') ORDER BY FIELD(priority, 'high', 'normal'), created_at ASC",
+      [sessionId]
+    );
+    return rows;
+  } catch (err) {
+    console.error(`Failed to get pending jobs for ${sessionId}:`, err.message);
+    return [];
+  }
+}
+
+async function getMessageJobById(jobId, userId) {
+  if (!pool || !isConnected) throw new Error("Database not connected.");
+  const [rows] = await pool.query(
+    'SELECT * FROM message_jobs WHERE id = ? AND user_id = ?',
+    [jobId, parseInt(userId)]
+  );
+  return rows[0] || null;
+}
+
+async function getMessageJobs(userId, status = null, limit = 50) {
+  if (!pool || !isConnected) throw new Error("Database not connected.");
+  const safeLimit = Math.min(Math.max(parseInt(limit) || 50, 1), 200);
+  if (status) {
+    const [rows] = await pool.query(
+      'SELECT * FROM message_jobs WHERE user_id = ? AND status = ? ORDER BY created_at DESC LIMIT ?',
+      [parseInt(userId), status, safeLimit]
+    );
+    return rows;
+  }
+  const [rows] = await pool.query(
+    'SELECT * FROM message_jobs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?',
+    [parseInt(userId), safeLimit]
+  );
+  return rows;
+}
+
+// =========================================================
+// WEBHOOK ENDPOINTS & DELIVERIES
+// =========================================================
+
+async function getWebhookEndpoints(userId) {
+  if (!pool || !isConnected) throw new Error("Database not connected.");
+  const [rows] = await pool.query(
+    'SELECT id, user_id, url, events, is_active, created_at, updated_at FROM webhook_endpoints WHERE user_id = ? ORDER BY created_at DESC',
+    [parseInt(userId)]
+  );
+  return rows;
+}
+
+async function getActiveWebhookEndpointsForEvent(userId, eventType) {
+  if (!pool || !isConnected) return [];
+  try {
+    const [rows] = await pool.query(
+      'SELECT * FROM webhook_endpoints WHERE user_id = ? AND is_active = 1',
+      [parseInt(userId)]
+    );
+    return rows.filter(r => !r.events || r.events.split(',').map(e => e.trim()).includes(eventType));
+  } catch (err) {
+    return [];
+  }
+}
+
+async function createWebhookEndpoint(userId, url, secret, events = 'session.update,message.status,message.inbound') {
+  if (!pool || !isConnected) throw new Error("Database not connected.");
+  const [res] = await pool.query(
+    'INSERT INTO webhook_endpoints (user_id, url, secret, events) VALUES (?, ?, ?, ?)',
+    [parseInt(userId), url, secret, events]
+  );
+  const [rows] = await pool.query('SELECT id, user_id, url, events, is_active, created_at FROM webhook_endpoints WHERE id = ?', [res.insertId]);
+  return rows[0];
+}
+
+async function deleteWebhookEndpoint(id, userId) {
+  if (!pool || !isConnected) throw new Error("Database not connected.");
+  const [res] = await pool.query('DELETE FROM webhook_endpoints WHERE id = ? AND user_id = ?', [parseInt(id), parseInt(userId)]);
+  return res.affectedRows > 0;
+}
+
+async function logWebhookDelivery(endpointId, userId, eventType, payload, status, responseCode = null, errorMessage = null) {
+  if (!pool || !isConnected) return;
+  try {
+    await pool.query(
+      'INSERT INTO webhook_deliveries (endpoint_id, user_id, event_type, payload, status, response_code, error_message) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [parseInt(endpointId), parseInt(userId), eventType, JSON.stringify(payload), status, responseCode, errorMessage]
+    );
+  } catch (err) {
+    console.error('Failed to log webhook delivery:', err.message);
+  }
+}
+
+async function getWebhookDeliveries(userId, limit = 30) {
+  if (!pool || !isConnected) throw new Error("Database not connected.");
+  const safeLimit = Math.min(Math.max(parseInt(limit) || 30, 1), 100);
+  const [rows] = await pool.query(
+    'SELECT wd.*, we.url FROM webhook_deliveries wd JOIN webhook_endpoints we ON wd.endpoint_id = we.id WHERE wd.user_id = ? ORDER BY wd.created_at DESC LIMIT ?',
+    [parseInt(userId), safeLimit]
+  );
+  return rows;
+}
+
+async function closeDb() {
+  if (pool) {
+    try {
+      await pool.end();
+      isConnected = false;
+      pool = null;
+    } catch (err) {
+      console.error('Error closing MySQL pool:', err.message);
+    }
+  }
+}
+
 module.exports = {
   connectDb,
+  closeDb,
   logMessage,
   updateMessageStatus,
   createCampaign,
   updateCampaignStatus,
+  updateCampaignControl,
+  getPendingCampaignRecipients,
   updateRecipientStatus,
   getCampaigns,
   getCampaignDetails,
@@ -753,10 +1055,22 @@ module.exports = {
   verifyApiKey,
   setResetToken,
   getUserByResetToken,
+  consumeResetTokenAndUpdatePassword,
   resetUserPassword,
   getMcpRegistries,
   createMcpRegistry,
   updateMcpRegistry,
   deleteMcpRegistry,
+  createMessageJob,
+  updateMessageJobStatus,
+  getPendingMessageJobs,
+  getMessageJobById,
+  getMessageJobs,
+  getWebhookEndpoints,
+  getActiveWebhookEndpointsForEvent,
+  createWebhookEndpoint,
+  deleteWebhookEndpoint,
+  logWebhookDelivery,
+  getWebhookDeliveries,
   pool
 };

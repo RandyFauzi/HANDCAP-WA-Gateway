@@ -12,30 +12,30 @@ const app = express();
 
 global.dbError = null;
 app.use((req, res, next) => {
+  if (req.path === '/api/v1/health') return next();
   if (global.dbError) {
-    res.status(500).send(`
+    if (req.path.startsWith('/api/')) {
+      return res.status(503).json({
+        status: 'error',
+        message: 'Service Unavailable: Database connection is not ready.'
+      });
+    }
+    res.status(503).send(`
       <!DOCTYPE html>
       <html>
       <head>
-        <title>Database Error | HANDCAP</title>
+        <title>Service Unavailable | HANDCAP</title>
         <style>
-          body { font-family: sans-serif; background-color: #f8d7da; color: #721c24; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; margin: 0; padding: 20px; text-align: center; }
-          .container { background: white; padding: 30px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); max-width: 600px; width: 100%; }
-          h1 { margin-top:0; color: #dc3545; }
-          .error-msg { background: #f8f9fa; padding: 15px; border-left: 4px solid #dc3545; text-align: left; font-family: monospace; overflow-x: auto; margin: 20px 0; }
-          p { line-height: 1.6; }
+          body { font-family: 'Inter', sans-serif; background-color: #f8fafc; color: #1e293b; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; margin: 0; padding: 20px; text-align: center; }
+          .container { background: white; padding: 32px; border-radius: 12px; border: 1px solid #e2e8f0; box-shadow: 0 4px 12px rgba(0,0,0,0.06); max-width: 520px; width: 100%; }
+          h1 { margin-top: 0; color: #dc2626; font-size: 1.4rem; }
+          p { line-height: 1.6; color: #475569; font-size: 0.92rem; }
         </style>
       </head>
       <body>
         <div class="container">
-          <h1>🚨 Database Connection Failed!</h1>
-          <p>The HANDCAP Gateway cannot start because it failed to connect to the MySQL Database on Hostinger.</p>
-          <div class="error-msg">
-            <strong>Error Details:</strong><br><br>
-            ${global.dbError}
-          </div>
-          <p><strong>How to fix:</strong></p>
-          <p style="text-align:left;">1. Open Hostinger File Manager.<br>2. Edit the <code>.env</code> file in this folder.<br>3. Make sure <code>DB_HOST</code>, <code>DB_USER</code>, <code>DB_PASSWORD</code>, and <code>DB_NAME</code> are perfectly correct according to your Hostinger MySQL database.<br>4. Save the file and restart the server (or just make an empty commit).</p>
+          <h1>Database Connection Unavailable</h1>
+          <p>The HANDCAP Gateway cannot serve requests because the MySQL database is unreachable. Please verify your <code>.env</code> database configuration and restart the service.</p>
         </div>
       </body>
       </html>
@@ -67,11 +67,15 @@ app.set('socketio', io);
 // Register global io in sessionManager — persists across all reconnects
 sessionManager.setGlobalIo(io);
 
-// Mount API routes
+// Mount API routes (v1 & v2)
 app.use('/api/v1', apiRoutes);
+app.use('/api/v2', apiRoutes);
 
 const jwt = require('jsonwebtoken');
 const JWT_SECRET = process.env.JWT_SECRET || 'supersecretjwtkey';
+if (!process.env.JWT_SECRET) {
+  console.warn('[SECURITY WARNING] JWT_SECRET is not set in .env! Using fallback key. Set a strong JWT_SECRET in production.');
+}
 
 // Socket.io Authentication Middleware
 io.use((socket, next) => {
@@ -197,9 +201,19 @@ const PORT = process.env.PORT || 3000;
 })();
 
 // Graceful shutdown
-process.on('SIGTERM', () => {
-  console.log('SIGTERM received. Shutting down gracefully...');
-  server.close(() => {
-    console.log('Process terminated.');
+async function gracefulShutdown(signal) {
+  console.log(`${signal} received. Shutting down gracefully...`);
+  try {
+    await sessionManager.shutdownAllSessions();
+  } catch (e) {}
+  io.close();
+  server.close(async () => {
+    await db.closeDb();
+    console.log('Process terminated cleanly.');
+    process.exit(0);
   });
-});
+  setTimeout(() => process.exit(0), 5000).unref();
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
