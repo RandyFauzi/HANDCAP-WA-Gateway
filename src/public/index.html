@@ -1031,6 +1031,45 @@
       border-radius: 3px;
     }
 
+    /* API Hub Horizontal Sub-Tabs (Stripe/Resend Style) */
+    .api-subtabs-wrap {
+      display: none;
+      margin-bottom: 1.5rem;
+      border-bottom: 1px solid #e2e8f0;
+      padding-bottom: 0.75rem;
+    }
+    .api-subtabs-wrap.visible {
+      display: block;
+    }
+    .api-subtabs-bar {
+      display: flex;
+      gap: 0.4rem;
+      flex-wrap: wrap;
+      margin-top: 0.75rem;
+    }
+    .api-subtab-btn {
+      background: #f1f5f9;
+      color: #475569;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      padding: 0.45rem 0.9rem;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: none;
+      transition: all 0.15s ease;
+    }
+    .api-subtab-btn:hover {
+      background: #e2e8f0;
+      color: #0f172a;
+      transform: none;
+    }
+    .api-subtab-btn.active {
+      background: #1d4ed8;
+      color: #ffffff;
+      border-color: #1d4ed8;
+    }
+
     /* Responsive Mobile & Tablet Enhancements */
     .mobile-menu-btn {
       display: none;
@@ -1062,7 +1101,8 @@
       }
       .overview-two-col,
       .broadcast-grid,
-      .sandbox-grid {
+      .sandbox-grid,
+      .webhook-form-grid {
         grid-template-columns: 1fr !important;
       }
       .main-content {
@@ -1098,6 +1138,22 @@
 
     <!-- MAIN CONTENT SCROLL AREA -->
     <main class="main-content">
+      <!-- Unified Integrasi API Sub-Navigation Bar -->
+      <div class="api-subtabs-wrap" id="api-hub-subtabs">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+          <div>
+            <h2 style="font-size:1.3rem; font-weight:800; color:var(--text-title); letter-spacing:-0.02em; margin:0;">Integrasi API & Developer</h2>
+            <p style="font-size:0.82rem; color:var(--text-muted); margin:0.2rem 0 0;">Kelola API Key, pasang Webhook, pantau Delivery Logs, & uji kirim pesan dalam satu tempat.</p>
+          </div>
+        </div>
+        <div class="api-subtabs-bar">
+          <button type="button" class="api-subtab-btn active" data-subtab="tab-settings" onclick="switchTab('tab-settings', document.getElementById('sidebar-api-hub-btn'))">API Keys & Akun</button>
+          <button type="button" class="api-subtab-btn" data-subtab="tab-logs" onclick="switchTab('tab-logs', document.getElementById('sidebar-api-hub-btn'))">Webhooks & Delivery Logs</button>
+          <button type="button" class="api-subtab-btn" data-subtab="tab-sandbox" onclick="switchTab('tab-sandbox', document.getElementById('sidebar-api-hub-btn'))">Uji Coba (Sandbox)</button>
+          <button type="button" class="api-subtab-btn" data-subtab="tab-docs" onclick="switchTab('tab-docs', document.getElementById('sidebar-api-hub-btn'))">Dokumentasi API</button>
+        </div>
+      </div>
+
       <div class="tab-content active" id="tab-overview">
         <div style="padding: 4rem 2rem; text-align: center;"><div class="spinner" style="margin: 0 auto; width: 24px; height: 24px;"></div><p style="margin-top: 0.75rem; font-size: 0.85rem; color: var(--text-muted);">Memuat halaman...</p></div>
       </div>
@@ -1609,7 +1665,9 @@ print(response.json())`;
       }
     }
 
-    // Tab switcher
+    // Tab switcher (supports unified Integrasi API sub-tabs)
+    const API_HUB_TABS = ['tab-settings', 'tab-logs', 'tab-sandbox', 'tab-docs'];
+
     function switchTab(tabId, menuItemElement) {
       // Hide all tabs
       const tabs = document.querySelectorAll('.tab-content');
@@ -1619,14 +1677,31 @@ print(response.json())`;
       const targetTab = document.getElementById(tabId);
       if (targetTab) targetTab.classList.add('active');
 
+      // Manage unified Integrasi API sub-tab bar
+      const apiSubtabsWrap = document.getElementById('api-hub-subtabs');
+      const isApiHubTab = API_HUB_TABS.includes(tabId);
+      if (apiSubtabsWrap) {
+        apiSubtabsWrap.classList.toggle('visible', isApiHubTab);
+        if (isApiHubTab) {
+          document.querySelectorAll('.api-subtab-btn').forEach(btn => {
+            btn.classList.toggle('active', btn.getAttribute('data-subtab') === tabId);
+          });
+        }
+      }
+
       // Update sidebar active menu class
       const menuItems = document.querySelectorAll('.sidebar-menu .menu-item');
       menuItems.forEach(item => item.classList.remove('active'));
-      menuItemElement.classList.add('active');
+      const effectiveMenu = isApiHubTab
+        ? (document.getElementById('sidebar-api-hub-btn') || menuItemElement)
+        : menuItemElement;
+      if (effectiveMenu) effectiveMenu.classList.add('active');
 
       // Update Top Nav Title
       const titleLabel = document.getElementById('nav-current-title');
-      if (titleLabel) titleLabel.innerText = menuItemElement.innerText.trim();
+      if (titleLabel) {
+        titleLabel.innerText = isApiHubTab ? 'Integrasi API' : (effectiveMenu ? effectiveMenu.innerText.trim() : 'Dashboard');
+      }
 
       // Close mobile sidebar drawer on navigation
       const sidebar = document.getElementById('app-sidebar');
@@ -3375,8 +3450,10 @@ print(response.json())`;
           const payload = JSON.parse(atob(payloadB64));
           const isAdmin = (payload.role === 'admin' || payload.email === 'randyfauzi24@gmail.com' || payload.userId === 1);
           const adminMenuItem = document.getElementById('sidebar-admin-users');
+          const adminHeading = document.getElementById('sidebar-admin-heading');
           if (isAdmin && adminMenuItem) {
             adminMenuItem.style.display = 'flex';
+            if (adminHeading) adminHeading.style.display = 'block';
           }
           const emailEl = document.getElementById('sidebar-user-email');
           const roleEl = document.getElementById('sidebar-user-role');

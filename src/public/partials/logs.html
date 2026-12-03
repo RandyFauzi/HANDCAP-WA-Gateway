@@ -1,58 +1,57 @@
-<!-- Webhook & Delivery Logs (Simplified Oqari Style) -->
-<div style="display:flex; flex-direction:column; gap:1.5rem;">
+<!-- Webhook & Delivery Logs (Clean Horizontal Form + Balanced Tables) -->
+<div style="display:flex; flex-direction:column; gap:1.25rem;">
 
-  <!-- Page Header -->
-  <div style="display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:1rem;">
-    <div>
-      <h2 style="font-size: 1.35rem; font-weight: 800; color: var(--text-title); letter-spacing: -0.02em; margin-bottom: 0.2rem;">Webhook & Delivery Logs</h2>
-      <p style="font-size: 0.84rem; color: var(--text-muted);">Hubungkan endpoint website Anda untuk menerima QR Code, status pesan, & chat masuk secara real-time.</p>
-    </div>
-    <button class="btn-secondary" onclick="testWebhook()" style="font-size:0.8rem; padding:0.5rem 0.9rem;">
-      Kirim Test Ping Webhook
-    </button>
-  </div>
-
-  <!-- Step 1: Webhook Setup + Recent Deliveries -->
-  <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap:1.25rem; align-items:start;">
-    <div class="card">
-      <div class="card-header">
-        <h3 class="card-title">1. Daftarkan URL Webhook Website Anda</h3>
+  <!-- 1. Add Webhook Bar -->
+  <div class="card">
+    <div class="card-header" style="flex-direction:row; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0.75rem;">
+      <div>
+        <h3 class="card-title">Pasang Webhook Website Anda</h3>
+        <span style="font-size:0.78rem; color:var(--text-muted);">Terima QR Code, status pesan, & chat masuk secara real-time. Secret <code>whsec_...</code> muncul sekali saat disimpan.</span>
       </div>
-      <div class="card-body" style="display:flex; flex-direction:column; gap:0.9rem;">
-        <div style="background:#eff6ff; border:1px solid #dbeafe; border-radius:8px; padding:0.75rem; font-size:0.78rem; color:#1e3a8a; line-height:1.5;">
-          Saat Anda klik <strong>+ Simpan Webhook</strong>, sistem akan menampilkan <strong>Signing Secret (<code>whsec_...</code>)</strong> satu kali untuk memverifikasi request di website Anda.
-        </div>
-
+      <button class="btn-secondary" onclick="testWebhook()" style="font-size:0.78rem; padding:0.45rem 0.85rem;">
+        Kirim Test Ping
+      </button>
+    </div>
+    <div class="card-body">
+      <div style="display:grid; grid-template-columns: 1.5fr 1fr auto; gap:0.75rem; align-items:end;" class="webhook-form-grid">
         <div class="form-group" style="margin-bottom:0;">
           <label for="webhook-url-input">URL Endpoint Penerima</label>
           <input type="url" id="webhook-url-input" placeholder="https://website-anda.com/api/webhooks/handcap">
         </div>
         <div class="form-group" style="margin-bottom:0;">
-          <label for="webhook-events-input">Event yang Dikirim</label>
+          <label for="webhook-events-input">Event Filter</label>
           <input type="text" id="webhook-events-input" value="session.update,message.status,message.inbound,webhook.test">
         </div>
-        <button onclick="createWebhook()" style="width:100%; padding:0.65rem;">+ Simpan Webhook</button>
+        <button onclick="createWebhook()" style="padding:0.72rem 1.25rem; white-space:nowrap;">+ Simpan Webhook</button>
+      </div>
+    </div>
+  </div>
 
-        <div style="border:1px solid var(--border-color); border-radius:10px; overflow:hidden; margin-top:0.25rem;">
-          <table class="premium-table" style="font-size:0.8rem;">
-            <thead>
-              <tr>
-                <th>URL Aktif</th>
-                <th>Event</th>
-                <th style="text-align:right;">Aksi</th>
-              </tr>
-            </thead>
-            <tbody id="webhooks-table-body">
-              <tr><td colspan="3" style="text-align:center; padding:1.5rem; color:var(--text-muted);">Belum ada webhook.</td></tr>
-            </tbody>
-          </table>
-        </div>
+  <!-- 2. Two Balanced Tables: Active Endpoints + Webhook Deliveries -->
+  <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap:1.25rem; align-items:start;">
+    <div class="card">
+      <div class="card-header">
+        <h3 class="card-title">Daftar Webhook Aktif</h3>
+      </div>
+      <div class="card-body" style="padding:0; overflow-x:auto;">
+        <table class="premium-table" style="font-size:0.8rem;">
+          <thead>
+            <tr>
+              <th>URL Endpoint</th>
+              <th>Event</th>
+              <th style="text-align:right;">Aksi</th>
+            </tr>
+          </thead>
+          <tbody id="webhooks-table-body">
+            <tr><td colspan="3" style="text-align:center; padding:1.75rem; color:var(--text-muted);">Belum ada webhook.</td></tr>
+          </tbody>
+        </table>
       </div>
     </div>
 
     <div class="card">
       <div class="card-header" style="flex-direction:row; align-items:center; justify-content:space-between;">
-        <h3 class="card-title">2. Status Pengiriman Webhook</h3>
+        <h3 class="card-title">Status Pengiriman Webhook</h3>
         <button class="btn-secondary" onclick="loadWebhooks()" style="padding:0.35rem 0.75rem; font-size:0.78rem;">Segarkan</button>
       </div>
       <div class="card-body" style="padding:0; overflow-x:auto;">
@@ -65,19 +64,19 @@
             </tr>
           </thead>
           <tbody id="webhook-deliveries-table-body">
-            <tr><td colspan="3" style="text-align:center; padding:1.5rem; color:var(--text-muted);">Belum ada riwayat pengiriman.</td></tr>
+            <tr><td colspan="3" style="text-align:center; padding:1.75rem; color:var(--text-muted);">Belum ada riwayat pengiriman.</td></tr>
           </tbody>
         </table>
       </div>
     </div>
   </div>
 
-  <!-- Step 2: Persistent Message Jobs -->
+  <!-- 3. Persistent Message Jobs (Delivery Logs) -->
   <div class="card">
     <div class="card-header" style="flex-direction:row; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0.75rem;">
       <div>
-        <h3 class="card-title">3. Riwayat Antrean Pesan (Delivery Logs)</h3>
-        <span style="font-size:0.78rem; color:var(--text-muted);">Log pengiriman pesan API v1/v2 yang tersimpan persisten di MySQL.</span>
+        <h3 class="card-title">Delivery Logs (Antrean Pesan Persisten)</h3>
+        <span style="font-size:0.78rem; color:var(--text-muted);">Status setiap pesan yang dikirim melalui API v1/v2.</span>
       </div>
       <div style="display:flex; align-items:center; gap:0.5rem;">
         <select id="jobs-status-filter" onchange="loadDeliveryLogs()" style="padding:0.4rem 0.75rem; font-size:0.8rem; border-radius:6px;">
