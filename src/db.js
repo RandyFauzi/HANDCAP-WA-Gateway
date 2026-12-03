@@ -237,9 +237,12 @@ async function connectDb() {
         CREATE TABLE IF NOT EXISTS message_jobs (
           id VARCHAR(64) PRIMARY KEY,
           user_id INT NOT NULL,
+          tenant_id INT NULL,
           session_id VARCHAR(50) NOT NULL,
           recipient VARCHAR(50) NOT NULL,
           message TEXT NOT NULL,
+          media_url VARCHAR(500) NULL,
+          media_type VARCHAR(20) NULL,
           priority VARCHAR(10) NOT NULL DEFAULT 'normal',
           status VARCHAR(20) NOT NULL DEFAULT 'queued',
           idempotency_key VARCHAR(128) NULL,
@@ -254,6 +257,16 @@ async function connectDb() {
           INDEX idx_user_created (user_id, created_at)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
       `);
+
+      // Additive media columns migration for existing message_jobs
+      try {
+        const [mCols] = await pool.query("SHOW COLUMNS FROM message_jobs LIKE 'media_url'");
+        if (mCols.length === 0) {
+          await pool.query("ALTER TABLE message_jobs ADD COLUMN media_url VARCHAR(500) NULL AFTER message, ADD COLUMN media_type VARCHAR(20) NULL AFTER media_url");
+        }
+      } catch (err) {
+        console.warn('Migration warning (message_jobs.media_url):', err.message);
+      }
 
       // Per-workspace Webhook Endpoints & Delivery Logs
       await pool.query(`
@@ -964,7 +977,7 @@ async function deleteMcpRegistry(id, userId) {
 // PERSISTENT MESSAGE JOBS (Queue & Idempotency)
 // =========================================================
 
-async function createMessageJob({ id, userId, tenantId = null, sessionId, recipient, message, priority = 'normal', idempotencyKey = null }) {
+async function createMessageJob({ id, userId, tenantId = null, sessionId, recipient, message, mediaUrl = null, mediaType = null, priority = 'normal', idempotencyKey = null }) {
   if (!pool || !isConnected) throw new Error("Database not connected.");
   if (idempotencyKey) {
     const [existing] = await pool.query(
@@ -976,8 +989,8 @@ async function createMessageJob({ id, userId, tenantId = null, sessionId, recipi
     }
   }
   await pool.query(
-    'INSERT INTO message_jobs (id, user_id, tenant_id, session_id, recipient, message, priority, status, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    [id, parseInt(userId), tenantId ? parseInt(tenantId) : null, sessionId, recipient, message, priority, 'queued', idempotencyKey]
+    'INSERT INTO message_jobs (id, user_id, tenant_id, session_id, recipient, message, media_url, media_type, priority, status, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    [id, parseInt(userId), tenantId ? parseInt(tenantId) : null, sessionId, recipient, message, mediaUrl, mediaType, priority, 'queued', idempotencyKey]
   );
   const [rows] = await pool.query('SELECT * FROM message_jobs WHERE id = ?', [id]);
   return { job: rows[0], deduplicated: false };
@@ -1109,7 +1122,7 @@ async function getWebhookDeliveries(userId, limit = 30) {
 // MULTI-TENANT SAAS (Tenants & WA Sessions)
 // =========================================================
 
-async function resolveOrCreateTenant(ownerUserId, externalTenantId, name = null, rateLimitPerMin = 50) {
+async function resolveOrCreateTenant(ownerUserId, externalTenantId, name = null, rateLimitPerMin = 120) {
   if (!pool || !isConnected) throw new Error("Database not connected.");
   const uid = parseInt(ownerUserId);
   const extId = String(externalTenantId).trim();
@@ -1124,7 +1137,7 @@ async function resolveOrCreateTenant(ownerUserId, externalTenantId, name = null,
 
   await pool.query(
     'INSERT INTO tenants (owner_user_id, external_tenant_id, name, rate_limit_per_min) VALUES (?, ?, ?, ?)',
-    [uid, extId, name || extId, parseInt(rateLimitPerMin) || 50]
+    [uid, extId, name || extId, parseInt(rateLimitPerMin) || 120]
   );
   const [rows] = await pool.query(
     'SELECT * FROM tenants WHERE owner_user_id = ? AND external_tenant_id = ?',

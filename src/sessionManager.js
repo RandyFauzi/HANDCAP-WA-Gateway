@@ -443,12 +443,13 @@ async function initSession(sessionId, io = null, forceRestart = false) {
       sessionData.qr = null;
       sessionData.qrDataUrl = null;
       sessionData.reconnectCount = 0;
+      const connectedPhone = socket?.user?.id ? String(socket.user.id).split(':')[0].split('@')[0] : null;
+      sessionData.phoneNumber = connectedPhone;
       emitStatus('connected');
       console.log(`[SessionManager: ${sessionId}] Connected successfully!`);
 
       const meta = await resolveSessionWebhookMeta(sessionId);
       if (Number.isFinite(meta.ownerId)) {
-        const connectedPhone = socket?.user?.id ? String(socket.user.id).split(':')[0].split('@')[0] : null;
         dispatchWebhook(meta.ownerId, 'session.update', {
           sessionId: meta.sessionId,
           tenantId: meta.tenantId,
@@ -601,6 +602,8 @@ async function recoverPendingJobs(sessionId) {
         jobId: job.id,
         cleanPhone: `${formattedPhone}@s.whatsapp.net`,
         message: job.message,
+        mediaUrl: job.media_url || null,
+        mediaType: job.media_type || null,
         priority: job.priority || 'normal',
         resolve: () => {},
         reject: () => {},
@@ -646,7 +649,7 @@ async function processQueue(sessionId) {
     }
 
     const task = session.queue.shift();
-    const { jobId, cleanPhone, message, priority, resolve, reject, fakeMsgId, skipChatHistory } = task;
+    const { jobId, cleanPhone, message, mediaUrl, mediaType, priority, resolve, reject, fakeMsgId, skipChatHistory } = task;
     const phoneOnly = cleanPhone.split('@')[0];
 
     if (jobId) {
@@ -662,12 +665,53 @@ async function processQueue(sessionId) {
         await session.socket.sendPresenceUpdate('composing', cleanPhone);
         const typingDelay = priority === 'high'
           ? Math.floor(Math.random() * 500) + 500
-          : Math.floor(Math.random() * 1500) + 1500;
+          : Math.floor(Math.random() * 1000) + 1000;
         await new Promise(r => setTimeout(r, typingDelay));
       } catch (presenceErr) {}
 
-      // 2. Send the message via Baileys
-      sentMessage = await session.socket.sendMessage(cleanPhone, { text: message });
+      // 2. Build payload (text or media + caption) & send via Baileys
+      let waPayload;
+      if (mediaUrl) {
+        let mediaBuffer;
+        let detectedMime = 'image/jpeg';
+        try {
+          const mediaRes = await axios.get(mediaUrl, {
+            responseType: 'arraybuffer',
+            timeout: 15000,
+            maxContentLength: 16 * 1024 * 1024
+          });
+          mediaBuffer = Buffer.from(mediaRes.data);
+          if (mediaRes.headers && mediaRes.headers['content-type']) {
+            detectedMime = mediaRes.headers['content-type'].split(';')[0].trim();
+          }
+        } catch (dlErr) {
+          throw new Error(`Failed to download mediaUrl (${mediaUrl}): ${dlErr.message}`);
+        }
+
+        if (mediaType === 'document') {
+          let fileName = 'document';
+          try {
+            const urlPath = new URL(mediaUrl).pathname;
+            const base = path.basename(urlPath);
+            if (base) fileName = base;
+          } catch (e) {}
+          waPayload = {
+            document: mediaBuffer,
+            mimetype: detectedMime || 'application/octet-stream',
+            fileName,
+            caption: message || ''
+          };
+        } else {
+          waPayload = {
+            image: mediaBuffer,
+            caption: message || ''
+          };
+        }
+      } else {
+        waPayload = { text: message };
+      }
+
+      sentMessage = await session.socket.sendMessage(cleanPhone, waPayload);
       sendSucceeded = true;
 
       try {
@@ -765,13 +809,13 @@ async function processQueue(sessionId) {
       }
     }
 
-    // 3. Post-send cool-down delay
+    // 3. Post-send cool-down delay (500ms-1s for high priority OTP; 1.5s-4s for normal promo/notifications)
     if (session.queue.length > 0) {
       const nextTask = session.queue[0];
       const useShortCooldown = priority === 'high' || (nextTask && nextTask.priority === 'high');
       const cooldownDelay = useShortCooldown
         ? Math.floor(Math.random() * 500) + 500
-        : Math.floor(Math.random() * 3000) + 3000;
+        : Math.floor(Math.random() * 2500) + 1500;
       await new Promise(r => setTimeout(r, cooldownDelay));
     }
   }
@@ -818,6 +862,8 @@ async function sendMessage(sessionId, phone, message, priority = 'normal', optio
         sessionId,
         recipient: formattedPhone,
         message: options.skipChatHistory ? '[REDACTED_SENSITIVE_MESSAGE]' : message,
+        mediaUrl: options.mediaUrl || null,
+        mediaType: options.mediaType || null,
         priority,
         idempotencyKey: options.idempotencyKey || null
       });
@@ -842,6 +888,8 @@ async function sendMessage(sessionId, phone, message, priority = 'normal', optio
       jobId,
       cleanPhone,
       message,
+      mediaUrl: options.mediaUrl || null,
+      mediaType: options.mediaType || null,
       priority,
       resolve,
       reject,
@@ -851,7 +899,13 @@ async function sendMessage(sessionId, phone, message, priority = 'normal', optio
     };
 
     if (priority === 'high') {
-      session.queue.unshift(queueItem);
+      // Insert after existing high-priority items so high-priority stays FIFO and ahead of normal promo items
+      const firstNormalIdx = session.queue.findIndex(item => item.priority !== 'high');
+      if (firstNormalIdx === -1) {
+        session.queue.push(queueItem);
+      } else {
+        session.queue.splice(firstNormalIdx, 0, queueItem);
+      }
     } else {
       session.queue.push(queueItem);
     }

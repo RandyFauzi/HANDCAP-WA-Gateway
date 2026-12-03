@@ -171,7 +171,7 @@ const messageRateLimiter = (req, res, next) => {
     return next();
   }
   const bucketKey = req.tenant ? `t_${req.tenant.id}` : `u_${req.user.id}`;
-  const limit = req.tenant ? (req.tenant.rate_limit_per_min || 50) : 50;
+  const limit = req.tenant ? (req.tenant.rate_limit_per_min || 120) : 120;
   const now = Date.now();
   const windowMs = 60000;
 
@@ -299,9 +299,11 @@ router.get('/sessions', authenticate, resolveTenantContext, (req, res) => {
     .filter(s => s.id.startsWith(prefix))
     .map(s => {
       const mem = sessionManager.sessions.get(s.id);
+      const phoneNumber = mem?.phoneNumber || (mem?.socket?.user?.id ? String(mem.socket.user.id).split(':')[0].split('@')[0] : null);
       return {
         sessionId: s.id.slice(prefix.length),
         tenantId: req.tenant ? req.tenant.external_tenant_id : null,
+        phoneNumber,
         status: s.status,
         qr: s.qr,
         qrDataUrl: mem?.qrDataUrl || null
@@ -346,11 +348,14 @@ router.get('/sessions/:sessionId', authenticate, resolveTenantContext, async (re
     } catch (e) {}
   }
 
+  const phoneNumber = session.phoneNumber || (session.socket?.user?.id ? String(session.socket.user.id).split(':')[0].split('@')[0] : null);
+
   return res.status(200).json({
     status: 'success',
     data: {
       sessionId: cleanSessionId,
       tenantId: req.tenant ? req.tenant.external_tenant_id : null,
+      phoneNumber,
       status: session.status,
       qr: session.qr || null,
       qrDataUrl
@@ -1394,7 +1399,7 @@ router.delete('/mcp/:id', authenticate, async (req, res) => {
  * Enqueues a persistent message job with Idempotency-Key & optional X-Tenant-Id support (HTTP 202)
  */
 router.post('/messages', authenticate, resolveTenantContext, messageRateLimiter, async (req, res) => {
-  const { phone, message, session, priority, otp } = req.body;
+  const { phone, message, mediaUrl, mediaType, session, priority, otp } = req.body;
   const idempotencyKey = req.headers['idempotency-key'] || req.body.idempotencyKey || null;
   const scoped = resolveScopedSession(req, session || 'default');
   if (!scoped) {
@@ -1405,8 +1410,20 @@ router.post('/messages', authenticate, resolveTenantContext, messageRateLimiter,
   if (!phone || typeof phone !== 'string') {
     return res.status(400).json({ status: 'error', message: '"phone" is required and must be a string.' });
   }
-  if (!message || typeof message !== 'string') {
-    return res.status(400).json({ status: 'error', message: '"message" is required and must be a string.' });
+
+  const cleanMediaUrl = (typeof mediaUrl === 'string' && mediaUrl.trim()) ? mediaUrl.trim() : null;
+  const cleanMediaType = cleanMediaUrl ? (mediaType === 'document' ? 'document' : 'image') : null;
+
+  if (cleanMediaUrl && !/^https?:\/\/.+/i.test(cleanMediaUrl)) {
+    return res.status(400).json({ status: 'error', message: '"mediaUrl" must be a valid http/https URL.' });
+  }
+  if (mediaType && !['image', 'document'].includes(mediaType)) {
+    return res.status(400).json({ status: 'error', message: '"mediaType" must be "image" or "document".' });
+  }
+
+  const cleanMessage = typeof message === 'string' ? message : '';
+  if (!cleanMessage && !cleanMediaUrl) {
+    return res.status(400).json({ status: 'error', message: '"message" or "mediaUrl" is required.' });
   }
 
   const cleanPhone = sessionManager.formatPhoneNumber(phone);
@@ -1416,16 +1433,22 @@ router.post('/messages', authenticate, resolveTenantContext, messageRateLimiter,
 
   try {
     const priorityLevel = (priority === 'high' || otp === true) ? 'high' : 'normal';
-    const result = await sessionManager.sendMessage(sessionId, cleanPhone, message, priorityLevel, {
+    const result = await sessionManager.sendMessage(sessionId, cleanPhone, cleanMessage, priorityLevel, {
       idempotencyKey,
       asyncQueue: true,
-      tenantId: req.tenant ? req.tenant.id : null
+      tenantId: req.tenant ? req.tenant.id : null,
+      mediaUrl: cleanMediaUrl,
+      mediaType: cleanMediaType
     });
 
-    if (result.deduplicated && result.job && result.job.message !== message) {
+    if (
+      result.deduplicated &&
+      result.job &&
+      (result.job.message !== cleanMessage || (result.job.media_url || null) !== cleanMediaUrl)
+    ) {
       return res.status(409).json({
         status: 'error',
-        message: 'Conflict: Idempotency-Key already used with a different message payload.'
+        message: 'Conflict: Idempotency-Key already used with a different message or mediaUrl payload.'
       });
     }
 
@@ -1436,6 +1459,7 @@ router.post('/messages', authenticate, resolveTenantContext, messageRateLimiter,
         jobId: result.jobId || result?.key?.id,
         recipient: cleanPhone,
         status: result.status || 'queued',
+        mediaType: cleanMediaType,
         deduplicated: !!result.deduplicated
       }
     });
