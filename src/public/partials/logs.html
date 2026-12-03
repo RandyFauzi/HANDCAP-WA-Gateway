@@ -1,19 +1,20 @@
-<!-- Webhook & Delivery Logs (Clean Horizontal Form + Balanced Tables) -->
+<!-- Webhook & Delivery Logs (Clean Full-Width Stacked Cards, Zero Overflow) -->
 <div style="display:flex; flex-direction:column; gap:1.25rem;">
 
-  <!-- 1. Add Webhook Bar -->
+  <!-- 1. Webhook Endpoints Card (Form + Active List Unified) -->
   <div class="card">
     <div class="card-header" style="flex-direction:row; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0.75rem;">
       <div>
-        <h3 class="card-title">Pasang Webhook Website Anda</h3>
-        <span style="font-size:0.78rem; color:var(--text-muted);">Terima QR Code, status pesan, & chat masuk secara real-time. Secret <code>whsec_...</code> muncul sekali saat disimpan.</span>
+        <h3 class="card-title">Webhook Endpoints</h3>
+        <span style="font-size:0.78rem; color:var(--text-muted);">Kirim QR Code, status pesan, & chat masuk real-time ke endpoint website Anda.</span>
       </div>
-      <button class="btn-secondary" onclick="testWebhook()" style="font-size:0.78rem; padding:0.45rem 0.85rem;">
+      <button class="btn-secondary" onclick="testWebhook()" style="font-size:0.78rem; padding:0.45rem 0.9rem;">
         Kirim Test Ping
       </button>
     </div>
-    <div class="card-body">
-      <div style="display:grid; grid-template-columns: 1.5fr 1fr auto; gap:0.75rem; align-items:end;" class="webhook-form-grid">
+    <div class="card-body" style="display:flex; flex-direction:column; gap:1.25rem;">
+      <!-- Add Webhook Form -->
+      <div style="background:var(--bg-slate); border:1px solid var(--border-color); border-radius:10px; padding:1rem; display:grid; grid-template-columns: 1.6fr 1fr auto; gap:0.75rem; align-items:end;" class="webhook-form-grid">
         <div class="form-group" style="margin-bottom:0;">
           <label for="webhook-url-input">URL Endpoint Penerima</label>
           <input type="url" id="webhook-url-input" placeholder="https://website-anda.com/api/webhooks/handcap">
@@ -24,50 +25,48 @@
         </div>
         <button onclick="createWebhook()" style="padding:0.72rem 1.25rem; white-space:nowrap;">+ Simpan Webhook</button>
       </div>
-    </div>
-  </div>
 
-  <!-- 2. Two Balanced Tables: Active Endpoints + Webhook Deliveries -->
-  <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap:1.25rem; align-items:start;">
-    <div class="card">
-      <div class="card-header">
-        <h3 class="card-title">Daftar Webhook Aktif</h3>
-      </div>
-      <div class="card-body" style="padding:0; overflow-x:auto;">
-        <table class="premium-table" style="font-size:0.8rem;">
+      <!-- Active Webhooks Table (Full Width, No Horizontal Clipping) -->
+      <div style="border:1px solid var(--border-color); border-radius:10px; overflow-x:auto;">
+        <table class="premium-table" style="font-size:0.82rem;">
           <thead>
             <tr>
               <th>URL Endpoint</th>
               <th>Signing Secret</th>
-              <th style="text-align:right;">Aksi</th>
+              <th style="text-align:right; width:100px;">Aksi</th>
             </tr>
           </thead>
           <tbody id="webhooks-table-body">
-            <tr><td colspan="3" style="text-align:center; padding:1.75rem; color:var(--text-muted);">Belum ada webhook.</td></tr>
+            <tr><td colspan="3" style="text-align:center; padding:1.75rem; color:var(--text-muted);">Belum ada webhook terdaftar.</td></tr>
           </tbody>
         </table>
       </div>
     </div>
+  </div>
 
-    <div class="card">
-      <div class="card-header" style="flex-direction:row; align-items:center; justify-content:space-between;">
-        <h3 class="card-title">Status Pengiriman Webhook</h3>
-        <button class="btn-secondary" onclick="loadWebhooks()" style="padding:0.35rem 0.75rem; font-size:0.78rem;">Segarkan</button>
+  <!-- 2. Webhook Delivery History (Compact Scrollable Card) -->
+  <div class="card">
+    <div class="card-header" style="flex-direction:row; align-items:center; justify-content:space-between;">
+      <div>
+        <h3 class="card-title">Riwayat Pengiriman Webhook</h3>
+        <span style="font-size:0.76rem; color:var(--text-muted);">30 event webhook terakhir yang dikirim ke server Anda.</span>
       </div>
-      <div class="card-body" style="padding:0; overflow-x:auto;">
-        <table class="premium-table" style="font-size:0.8rem;">
-          <thead>
-            <tr>
-              <th>Event</th>
-              <th>Status / HTTP</th>
-              <th>Waktu</th>
-            </tr>
-          </thead>
-          <tbody id="webhook-deliveries-table-body">
-            <tr><td colspan="3" style="text-align:center; padding:1.75rem; color:var(--text-muted);">Belum ada riwayat pengiriman.</td></tr>
-          </tbody>
-        </table>
-      </div>
+      <button class="btn-secondary" onclick="loadWebhooks()" style="padding:0.35rem 0.8rem; font-size:0.78rem;">Segarkan</button>
+    </div>
+    <div class="card-body" style="padding:0; max-height:280px; overflow-y:auto; overflow-x:auto;">
+      <table class="premium-table" style="font-size:0.8rem;">
+        <thead style="position:sticky; top:0; z-index:5; background:var(--bg-slate);">
+          <tr>
+            <th>Event</th>
+            <th>Endpoint</th>
+            <th>Status / HTTP</th>
+            <th style="text-align:right;">Waktu</th>
+          </tr>
+        </thead>
+        <tbody id="webhook-deliveries-table-body">
+          <tr><td colspan="4" style="text-align:center; padding:1.75rem; color:var(--text-muted);">Belum ada riwayat pengiriman.</td></tr>
+        </tbody>
+      </table>
     </div>
   </div>
 
@@ -92,9 +91,9 @@
         </button>
       </div>
     </div>
-    <div class="card-body" style="padding:0; overflow-x:auto;">
+    <div class="card-body" style="padding:0; max-height:320px; overflow-y:auto; overflow-x:auto;">
       <table class="premium-table">
-        <thead>
+        <thead style="position:sticky; top:0; z-index:5; background:var(--bg-slate);">
           <tr>
             <th>Job ID / Waktu</th>
             <th>Sesi</th>
