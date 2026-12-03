@@ -39,6 +39,27 @@ function setGlobalIo(ioInstance) {
 }
 
 /**
+ * Resolve clean sessionId and external tenantId for webhook payloads
+ */
+async function resolveSessionWebhookMeta(sessionId) {
+  const ownerId = parseInt(String(sessionId).split('_')[0], 10);
+  const rawSlug = String(sessionId).replace(/^\d+_/, '');
+  const tenantMatch = rawSlug.match(/^t(\d+)_(.+)$/);
+  let externalTenantId = null;
+  const cleanSession = tenantMatch ? tenantMatch[2] : rawSlug;
+
+  if (tenantMatch) {
+    try {
+      const db = require('./db');
+      const tenant = await db.getTenantByInternalId(parseInt(tenantMatch[1], 10));
+      if (tenant) externalTenantId = tenant.external_tenant_id;
+    } catch (e) {}
+  }
+
+  return { ownerId, sessionId: cleanSession, tenantId: externalTenantId };
+}
+
+/**
  * Dispatch signed webhook to workspace endpoints + legacy ONFIX_WEBHOOK_URL
  */
 async function dispatchWebhook(userId, eventType, payload) {
@@ -77,18 +98,18 @@ async function dispatchWebhook(userId, eventType, payload) {
 /**
  * Trigger webhook notification on logout (workspace webhooks + legacy ONFIX_WEBHOOK_URL)
  */
-function sendWebhookNotification(sessionId, status) {
-  const userId = parseInt(String(sessionId).split('_')[0], 10);
-  const cleanSession = String(sessionId).replace(/^\d+_/, '');
+async function sendWebhookNotification(sessionId, status) {
+  const meta = await resolveSessionWebhookMeta(sessionId);
   const payload = {
-    sessionId: cleanSession,
+    sessionId: meta.sessionId,
+    tenantId: meta.tenantId,
     status,
-    message: `WhatsApp session '${cleanSession}' has been logged out and requires scanning QR code.`,
+    message: `WhatsApp session '${meta.sessionId}' has been logged out and requires scanning QR code.`,
     timestamp: new Date().toISOString()
   };
 
-  if (Number.isFinite(userId)) {
-    dispatchWebhook(userId, 'session.update', payload);
+  if (Number.isFinite(meta.ownerId)) {
+    dispatchWebhook(meta.ownerId, 'session.update', payload);
   }
 
   const webhookUrl = process.env.ONFIX_WEBHOOK_URL;
@@ -349,9 +370,22 @@ async function initSession(sessionId, io = null, forceRestart = false) {
           });
         }
 
-        // If it's an incoming message (not from me), forward to Gemini AI Hub
+        // If it's an incoming message (not from me), dispatch message.inbound webhook & forward to Gemini AI Hub
         if (!fromMe) {
           console.log(`[SessionManager: ${sessionId}] Incoming msg from ${phone} (replyJid: ${replyJid}): "${text.substring(0, 50)}"`);
+          resolveSessionWebhookMeta(sessionId).then(meta => {
+            if (Number.isFinite(meta.ownerId)) {
+              dispatchWebhook(meta.ownerId, 'message.inbound', {
+                sessionId: meta.sessionId,
+                tenantId: meta.tenantId,
+                msgId,
+                from: phone,
+                message: text,
+                timestamp: new Date().toISOString()
+              });
+            }
+          }).catch(() => {});
+
           const aiHubService = require('./aiHubService');
           // Pass replyJid (the correct phone JID, not LID) so AI Hub replies to the right number
           aiHubService.handleIncomingMessage(sessionId, phone, text, socket, io, replyJid).catch(err => {
@@ -380,13 +414,11 @@ async function initSession(sessionId, io = null, forceRestart = false) {
       emitStatus('qr', { qr, qrDataUrl: sessionData.qrDataUrl });
       console.log(`[SessionManager: ${sessionId}] QR Code received. Scan via Web Dashboard or External API.`);
 
-      const ownerId = parseInt(String(sessionId).split('_')[0], 10);
-      if (Number.isFinite(ownerId)) {
-        const rawSlug = String(sessionId).replace(/^\d+_/, '');
-        const tenantMatch = rawSlug.match(/^t(\d+)_(.+)$/);
-        dispatchWebhook(ownerId, 'session.update', {
-          sessionId: tenantMatch ? tenantMatch[2] : rawSlug,
-          internalTenantId: tenantMatch ? parseInt(tenantMatch[1], 10) : null,
+      const meta = await resolveSessionWebhookMeta(sessionId);
+      if (Number.isFinite(meta.ownerId)) {
+        dispatchWebhook(meta.ownerId, 'session.update', {
+          sessionId: meta.sessionId,
+          tenantId: meta.tenantId,
           status: 'qr',
           qr,
           qrDataUrl: sessionData.qrDataUrl,
@@ -414,10 +446,13 @@ async function initSession(sessionId, io = null, forceRestart = false) {
       emitStatus('connected');
       console.log(`[SessionManager: ${sessionId}] Connected successfully!`);
 
-      const ownerId = parseInt(String(sessionId).split('_')[0], 10);
-      if (Number.isFinite(ownerId)) {
-        dispatchWebhook(ownerId, 'session.update', {
-          sessionId: String(sessionId).replace(/^\d+_/, ''),
+      const meta = await resolveSessionWebhookMeta(sessionId);
+      if (Number.isFinite(meta.ownerId)) {
+        const connectedPhone = socket?.user?.id ? String(socket.user.id).split(':')[0].split('@')[0] : null;
+        dispatchWebhook(meta.ownerId, 'session.update', {
+          sessionId: meta.sessionId,
+          tenantId: meta.tenantId,
+          phoneNumber: connectedPhone,
           status: 'connected',
           timestamp: new Date().toISOString()
         });
@@ -675,13 +710,16 @@ async function processQueue(sessionId) {
       }
 
       if (Number.isFinite(userId)) {
-        dispatchWebhook(userId, 'message.status', {
-          jobId: jobId || null,
-          msgId: realMsgId,
-          recipient: phoneOnly,
-          status: finalJobStatus,
-          sessionId: sessionId.replace(`${userId}_`, '')
-        });
+        resolveSessionWebhookMeta(sessionId).then(meta => {
+          dispatchWebhook(meta.ownerId, 'message.status', {
+            jobId: jobId || null,
+            msgId: realMsgId,
+            recipient: phoneOnly,
+            status: finalJobStatus,
+            sessionId: meta.sessionId,
+            tenantId: meta.tenantId
+          });
+        }).catch(() => {});
       }
 
       if (!task.resolved) {
@@ -708,13 +746,16 @@ async function processQueue(sessionId) {
           await db.updateMessageStatus(fakeMsgId, 'FAILED_' + Date.now(), 'failed');
         }
         if (Number.isFinite(userId)) {
-          dispatchWebhook(userId, 'message.status', {
-            jobId: jobId || null,
-            recipient: phoneOnly,
-            status: 'failed',
-            error: err.message,
-            sessionId: sessionId.replace(`${userId}_`, '')
-          });
+          resolveSessionWebhookMeta(sessionId).then(meta => {
+            dispatchWebhook(meta.ownerId, 'message.status', {
+              jobId: jobId || null,
+              recipient: phoneOnly,
+              status: 'failed',
+              error: err.message,
+              sessionId: meta.sessionId,
+              tenantId: meta.tenantId
+            });
+          }).catch(() => {});
         }
 
         if (!task.resolved) {

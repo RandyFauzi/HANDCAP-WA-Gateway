@@ -1104,6 +1104,16 @@ async function getTenantsByOwner(ownerUserId) {
   return rows;
 }
 
+async function getTenantByInternalId(tenantId) {
+  if (!pool || !isConnected || !tenantId) return null;
+  try {
+    const [rows] = await pool.query('SELECT * FROM tenants WHERE id = ?', [parseInt(tenantId)]);
+    return rows[0] || null;
+  } catch (err) {
+    return null;
+  }
+}
+
 async function updateTenant(ownerUserId, externalTenantId, { status = null, name = null, rateLimitPerMin = null }) {
   if (!pool || !isConnected) throw new Error("Database not connected.");
   const updates = [];
@@ -1230,6 +1240,7 @@ module.exports = {
   getWebhookDeliveries,
   resolveOrCreateTenant,
   getTenantsByOwner,
+  getTenantByInternalId,
   updateTenant,
   upsertWaSession,
   getWaSessions,
