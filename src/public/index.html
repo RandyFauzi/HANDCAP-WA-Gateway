@@ -64,9 +64,12 @@
     body {
       background-color: var(--bg-slate);
       color: var(--text-main);
-      height: 100vh;
+      min-height: 100vh;
+      min-height: 100dvh;
       display: flex;
-      overflow: hidden;
+      overflow-x: hidden;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
     }
 
     /* Sidebar Layout (Oqari-Inspired Clean SaaS) */
@@ -80,7 +83,10 @@
       flex-shrink: 0;
       z-index: 100;
       transition: width 0.25s cubic-bezier(0.4, 0, 0.2, 1);
-      position: relative;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      height: 100dvh;
     }
 
     .sidebar.collapsed {
@@ -375,19 +381,22 @@
       display: flex;
       flex-direction: column;
       min-width: 0;
-      height: 100vh;
-      overflow: hidden;
+      min-height: 100vh;
+      min-height: 100dvh;
     }
 
     /* Top Navbar */
     .navbar {
       background-color: var(--bg-card);
       border-bottom: 1px solid var(--border-color);
-      padding: 1.25rem 2.5rem;
+      padding: 1rem 2rem;
       display: flex;
       justify-content: space-between;
       align-items: center;
       box-shadow: var(--shadow-sm);
+      position: sticky;
+      top: 0;
+      z-index: 50;
     }
 
     .nav-title {
@@ -417,9 +426,8 @@
 
     /* Content Panels */
     .main-content {
-      padding: 2.5rem;
+      padding: 2rem;
       flex: 1;
-      overflow-y: auto;
     }
 
     .tab-content {
@@ -1083,7 +1091,7 @@
       justify-content: center;
       margin-right: 0.75rem;
     }
-    @media (max-width: 900px) {
+    @media (max-width: 960px) {
       .mobile-menu-btn {
         display: inline-flex;
       }
@@ -1092,6 +1100,8 @@
         left: -260px;
         top: 0;
         bottom: 0;
+        height: 100vh;
+        height: 100dvh;
         z-index: 999;
         transition: left 0.25s ease;
       }
@@ -1102,11 +1112,29 @@
       .overview-two-col,
       .broadcast-grid,
       .sandbox-grid,
-      .webhook-form-grid {
+      .webhook-form-grid,
+      .form-row {
         grid-template-columns: 1fr !important;
       }
+      .navbar {
+        padding: 0.9rem 1.15rem;
+      }
       .main-content {
-        padding: 1.25rem !important;
+        padding: 1.15rem !important;
+      }
+      .card-body {
+        overflow-x: auto;
+      }
+    }
+    @media (max-width: 640px) {
+      .metrics-row {
+        grid-template-columns: 1fr 1fr !important;
+        gap: 0.75rem !important;
+      }
+      .modal-card {
+        width: 94vw !important;
+        max-height: 90dvh;
+        overflow-y: auto;
       }
     }
   </style>
