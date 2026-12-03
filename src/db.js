@@ -7,6 +7,36 @@ require('dotenv').config({ path: path.join(__dirname, '../.env') });
 let pool = null;
 let isConnected = false;
 
+const ENCRYPTION_SECRET = crypto
+  .createHash('sha256')
+  .update(process.env.JWT_SECRET || 'supersecretjwtkey')
+  .digest();
+
+function encryptSecret(plainText) {
+  if (!plainText) return null;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', ENCRYPTION_SECRET, iv);
+  const encrypted = Buffer.concat([cipher.update(String(plainText), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptSecret(stored) {
+  if (!stored || !String(stored).startsWith('enc:')) return null;
+  try {
+    const parts = String(stored).split(':');
+    if (parts.length !== 4) return null;
+    const iv = Buffer.from(parts[1], 'hex');
+    const tag = Buffer.from(parts[2], 'hex');
+    const data = Buffer.from(parts[3], 'hex');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', ENCRYPTION_SECRET, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  } catch (e) {
+    return null;
+  }
+}
+
 
 // =========================================================
 // INITIALIZATION
@@ -332,9 +362,9 @@ async function connectDb() {
         await pool.query('UPDATE users SET phone = COALESCE(phone, ?), role = ? WHERE email = ?', [defaultPhone, 'admin', email]);
       }
 
-      // Security cleanup: redact any legacy plain-text key_value stored in DB
+      // Security cleanup: redact any legacy unencrypted key_value stored in DB (preserve AES-256-GCM enc: values)
       try {
-        await pool.query("UPDATE api_keys SET key_value = NULL WHERE key_value IS NOT NULL");
+        await pool.query("UPDATE api_keys SET key_value = NULL WHERE key_value IS NOT NULL AND key_value NOT LIKE 'enc:%'");
       } catch (e) {}
 
     return true;
@@ -723,15 +753,23 @@ async function deleteUser(userId) {
 // API KEY MANAGEMENT
 // =========================================================
 
-async function getApiKeys(userId) {
+async function getApiKeys(userId, includeDecrypted = false) {
   const uid = parseInt(userId);
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
     const [rows] = await pool.query(
-      'SELECT id, name, key_preview, scopes, last_used_at, created_at FROM api_keys WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC',
+      'SELECT id, name, key_preview, key_value, scopes, last_used_at, created_at FROM api_keys WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC',
       [uid]
     );
-    return rows;
+    return rows.map(r => ({
+      id: r.id,
+      name: r.name,
+      key_preview: r.key_preview,
+      key_value: includeDecrypted ? decryptSecret(r.key_value) : null,
+      scopes: r.scopes,
+      last_used_at: r.last_used_at,
+      created_at: r.created_at
+    }));
   } catch (err) {
     console.error('Failed to get API keys:', err.message);
     return [];
@@ -742,9 +780,10 @@ async function createApiKey(userId, name, keyHash, keyPreview, keyValue = null, 
   const uid = parseInt(userId);
   if (!pool || !isConnected) throw new Error("Database not connected.");
   try {
+    const encryptedVal = keyValue ? encryptSecret(keyValue) : null;
     await pool.query(
-      'INSERT INTO api_keys (user_id, name, key_hash, key_preview, key_value, scopes) VALUES (?, ?, ?, ?, NULL, ?)',
-      [uid, name, keyHash, keyPreview, scopes]
+      'INSERT INTO api_keys (user_id, name, key_hash, key_preview, key_value, scopes) VALUES (?, ?, ?, ?, ?, ?)',
+      [uid, name, keyHash, keyPreview, encryptedVal, scopes]
     );
     const [rows] = await pool.query('SELECT id, name, key_preview, scopes, created_at FROM api_keys WHERE key_hash = ?', [keyHash]);
     return rows[0];
@@ -1003,10 +1042,13 @@ async function getMessageJobs(userId, status = null, limit = 50) {
 // WEBHOOK ENDPOINTS & DELIVERIES
 // =========================================================
 
-async function getWebhookEndpoints(userId) {
+async function getWebhookEndpoints(userId, includeSecret = false) {
   if (!pool || !isConnected) throw new Error("Database not connected.");
+  const cols = includeSecret
+    ? 'id, user_id, url, secret, events, is_active, created_at, updated_at'
+    : 'id, user_id, url, events, is_active, created_at, updated_at';
   const [rows] = await pool.query(
-    'SELECT id, user_id, url, events, is_active, created_at, updated_at FROM webhook_endpoints WHERE user_id = ? ORDER BY created_at DESC',
+    `SELECT ${cols} FROM webhook_endpoints WHERE user_id = ? ORDER BY created_at DESC`,
     [parseInt(userId)]
   );
   return rows;

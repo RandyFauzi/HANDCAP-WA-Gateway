@@ -1200,7 +1200,7 @@ router.delete('/admin/users/:id', authenticate, isAdmin, async (req, res) => {
  */
 router.get('/api-keys', authenticate, async (req, res) => {
   try {
-    const keys = await db.getApiKeys(req.user.id);
+    const keys = await db.getApiKeys(req.user.id, req.authType === 'jwt');
     return res.status(200).json({
       status: 'success',
       data: keys
@@ -1490,7 +1490,7 @@ router.get('/jobs', authenticate, async (req, res) => {
 
 router.get('/webhooks', authenticate, async (req, res) => {
   try {
-    const endpoints = await db.getWebhookEndpoints(req.user.id);
+    const endpoints = await db.getWebhookEndpoints(req.user.id, req.authType === 'jwt');
     return res.json({ status: 'success', data: endpoints });
   } catch (err) {
     return res.status(500).json({ status: 'error', message: err.message });

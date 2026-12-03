@@ -2736,14 +2736,27 @@ print(response.json())`;
           ? new Date(k.last_used_at).toLocaleString('id-ID', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
           : 'Belum pernah';
 
+        const hasFullKey = !!k.key_value;
+        const displayKey = k.key_value || k.key_preview || '';
+
         tr.innerHTML = `
           <td style="font-weight: 700; color: var(--text-title); text-align: left;">
             ${escapeHtml(k.name)}
             <div style="font-size:0.7rem; font-weight:400; color:var(--text-muted); margin-top:2px;">Terakhir dipakai: ${escapeHtml(lastUsed)}</div>
           </td>
           <td style="font-family: monospace; font-size: 0.8rem; text-align: left;">
-            <span class="badge badge-info" style="font-family:monospace;">${escapeHtml(k.key_preview || 'key_***')}</span>
-            <span style="color: var(--text-muted); font-size: 0.72rem; margin-left: 0.4rem;">(Tersimpan terenkripsi SHA-256)</span>
+            ${hasFullKey ? `
+              <span id="key-val-${k.id}" data-full-key="${escapeHtml(displayKey)}">••••••••••••••••••••••••••••••••</span>
+              <div style="display:inline-flex; gap:0.3rem; margin-left:0.5rem; vertical-align:middle; align-items:center;">
+                <button class="btn-secondary" id="key-toggle-btn-${k.id}" style="padding:0.2rem 0.45rem; font-size:0.72rem; border-radius:4px;" onclick="toggleApiKeyVisibility(${k.id})" title="Tampilkan / Sembunyikan">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                </button>
+                <button class="btn-secondary" style="padding:0.2rem 0.55rem; font-size:0.72rem; border-radius:4px;" onclick="copySecretValue('${escapeHtml(displayKey)}', 'API Key')">Salin</button>
+              </div>
+            ` : `
+              <span class="badge badge-info" style="font-family:monospace;">${escapeHtml(k.key_preview || 'key_***')}</span>
+              <span style="color: var(--text-muted); font-size: 0.7rem; margin-left: 0.35rem;">(Buat key baru untuk fitur lihat/salin)</span>
+            `}
           </td>
           <td>
             ${createdDate}
@@ -3562,8 +3575,19 @@ print(response.json())`;
         if (epRes.status === 'success' && epRes.data.length > 0) {
           epBody.innerHTML = epRes.data.map(ep => `
             <tr>
-              <td style="word-break:break-all; font-size:0.78rem;">${escapeHtml(ep.url)}</td>
-              <td style="font-size:0.72rem; color:var(--text-muted);">${escapeHtml(ep.events)}</td>
+              <td style="word-break:break-all; font-size:0.78rem;">
+                <div style="font-weight:600; color:var(--text-title);">${escapeHtml(ep.url)}</div>
+                <div style="font-size:0.7rem; color:var(--text-muted); margin-top:2px;">${escapeHtml(ep.events)}</div>
+              </td>
+              <td style="font-family:monospace; font-size:0.75rem; white-space:nowrap;">
+                ${ep.secret ? `
+                  <span id="wh-secret-${ep.id}" data-full-secret="${escapeHtml(ep.secret)}">••••••••••••••••••••</span>
+                  <button class="btn-secondary" id="wh-toggle-btn-${ep.id}" style="padding:0.18rem 0.4rem; font-size:0.7rem; border-radius:4px; margin-left:0.3rem;" onclick="toggleWebhookSecretVisibility(${ep.id})" title="Tampilkan / Sembunyikan">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                  </button>
+                  <button class="btn-secondary" style="padding:0.18rem 0.45rem; font-size:0.7rem; border-radius:4px;" onclick="copySecretValue('${escapeHtml(ep.secret)}', 'Webhook Secret')">Salin</button>
+                ` : '-'}
+              </td>
               <td style="text-align:right;"><button class="btn-danger" style="padding:0.25rem 0.55rem; font-size:0.72rem;" onclick="deleteWebhook(${ep.id})">Hapus</button></td>
             </tr>
           `).join('');
@@ -3625,6 +3649,30 @@ print(response.json())`;
           loadWebhooks();
         }
       } catch (err) {}
+    }
+
+    function copySecretValue(val, label = 'Token') {
+      if (!val) return;
+      navigator.clipboard.writeText(val).then(() => {
+        showToast('Berhasil Disalin', `${label} berhasil disalin ke clipboard!`, 'success');
+      }).catch(() => {
+        showToast('Gagal Salin', `Gagal menyalin ${label}.`, 'error');
+      });
+    }
+
+    function toggleWebhookSecretVisibility(whId) {
+      const span = document.getElementById(`wh-secret-${whId}`);
+      const btn = document.getElementById(`wh-toggle-btn-${whId}`);
+      if (!span || !btn) return;
+      const isHidden = span.innerText.includes('•');
+      const fullSecret = span.getAttribute('data-full-secret') || '';
+      if (isHidden) {
+        span.innerText = fullSecret;
+        btn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>`;
+      } else {
+        span.innerText = '••••••••••••••••••••';
+        btn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>`;
+      }
     }
 
     async function testWebhook() {
