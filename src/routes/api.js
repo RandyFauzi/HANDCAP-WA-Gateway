@@ -243,6 +243,88 @@ router.get('/status', authenticate, (req, res) => {
 });
 
 /**
+ * GET /api/v1/sessions
+ * Lists all WhatsApp sessions owned by the authenticated user/workspace
+ */
+router.get('/sessions', authenticate, (req, res) => {
+  const prefix = `${req.user.id}_`;
+  const userSessions = sessionManager.getAllSessionsStatus()
+    .filter(s => s.id.startsWith(prefix))
+    .map(s => ({
+      sessionId: s.id.slice(prefix.length),
+      status: s.status,
+      qr: s.qr
+    }));
+
+  return res.status(200).json({
+    status: 'success',
+    data: userSessions
+  });
+});
+
+/**
+ * GET /api/v1/sessions/:sessionId
+ * Fetches connection status and QR code for a specific dynamic session (for SaaS embedding)
+ */
+router.get('/sessions/:sessionId', authenticate, (req, res) => {
+  const cleanSessionId = String(req.params.sessionId || '').replace(/[^a-zA-Z0-9_\-]/g, '');
+  if (!cleanSessionId || cleanSessionId !== req.params.sessionId) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'Bad Request: Invalid sessionId format.'
+    });
+  }
+
+  const prefixedSessionId = `${req.user.id}_${cleanSessionId}`;
+  const session = sessionManager.sessions.get(prefixedSessionId);
+
+  if (!session) {
+    return res.status(404).json({
+      status: 'error',
+      message: `Session '${cleanSessionId}' not found. Call POST /api/v1/sessions first.`
+    });
+  }
+
+  return res.status(200).json({
+    status: 'success',
+    data: {
+      sessionId: cleanSessionId,
+      status: session.status,
+      qr: session.qr || null
+    }
+  });
+});
+
+/**
+ * DELETE /api/v1/sessions/:sessionId
+ * Gracefully logs out and removes a dynamic session via REST API
+ */
+router.delete('/sessions/:sessionId', authenticate, async (req, res) => {
+  const cleanSessionId = String(req.params.sessionId || '').replace(/[^a-zA-Z0-9_\-]/g, '');
+  if (!cleanSessionId || cleanSessionId !== req.params.sessionId) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'Bad Request: Invalid sessionId format.'
+    });
+  }
+
+  const prefixedSessionId = `${req.user.id}_${cleanSessionId}`;
+  try {
+    const io = req.app.get('socketio');
+    await sessionManager.deleteSession(prefixedSessionId, io);
+    return res.status(200).json({
+      status: 'success',
+      message: `Session '${cleanSessionId}' disconnected and removed.`
+    });
+  } catch (err) {
+    return res.status(500).json({
+      status: 'error',
+      message: err.message
+    });
+  }
+});
+
+/**
  * POST /api/v1/sessions
  * Creates or initializes a new WhatsApp session.
  */
@@ -256,12 +338,12 @@ router.post('/sessions', authenticate, async (req, res) => {
     });
   }
 
-  // Sanitize sessionId to prevent directory traversal
+  // Sanitize sessionId to prevent directory traversal (max 40 chars)
   const cleanSessionId = sessionId.replace(/[^a-zA-Z0-9_\-]/g, '');
-  if (!cleanSessionId || cleanSessionId !== sessionId) {
+  if (!cleanSessionId || cleanSessionId !== sessionId || cleanSessionId.length > 40) {
     return res.status(400).json({
       status: 'error',
-      message: 'Bad Request: "sessionId" must be alphanumeric (hyphens/underscores allowed).'
+      message: 'Bad Request: "sessionId" must be 1-40 alphanumeric characters (hyphens/underscores allowed).'
     });
   }
 

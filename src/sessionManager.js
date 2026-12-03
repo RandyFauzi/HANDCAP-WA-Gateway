@@ -374,6 +374,15 @@ async function initSession(sessionId, io = null, forceRestart = false) {
       emitStatus('connected');
       console.log(`[SessionManager: ${sessionId}] Connected successfully!`);
 
+      const ownerId = parseInt(String(sessionId).split('_')[0], 10);
+      if (Number.isFinite(ownerId)) {
+        dispatchWebhook(ownerId, 'session.update', {
+          sessionId: String(sessionId).replace(/^\d+_/, ''),
+          status: 'connected',
+          timestamp: new Date().toISOString()
+        });
+      }
+
       // Start keep-alive ping frame interval
       if (!sessionData.pingInterval) {
         sessionData.pingInterval = setInterval(async () => {
