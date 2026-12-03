@@ -118,26 +118,70 @@ router.get('/health', (req, res) => {
 });
 
 /**
- * Message sending rate limiter middleware
- * Limits to 50 messages per minute per user account
+ * Resolve optional SaaS Tenant Context from X-Tenant-Id header or tenantId param.
+ * Auto-provisions tenant record on first use and blocks suspended tenants.
+ */
+const resolveTenantContext = async (req, res, next) => {
+  const rawTenantId = req.headers['x-tenant-id'] || req.body?.tenantId || req.query?.tenantId;
+  if (!rawTenantId) {
+    req.tenant = null;
+    return next();
+  }
+
+  const cleanTenantId = String(rawTenantId).trim();
+  if (!/^[a-zA-Z0-9_\-]{1,64}$/.test(cleanTenantId)) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'Bad Request: Invalid tenantId / X-Tenant-Id format (1-64 alphanumeric, hyphens, underscores).'
+    });
+  }
+
+  try {
+    const tenant = await db.resolveOrCreateTenant(req.user.id, cleanTenantId);
+    if (tenant.status === 'suspended') {
+      return res.status(403).json({
+        status: 'error',
+        message: `Forbidden: Tenant '${cleanTenantId}' is currently suspended.`
+      });
+    }
+    req.tenant = tenant;
+    next();
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
+  }
+};
+
+/**
+ * Compute internal sessionKey & cleanSlug scoped by user and optional SaaS tenant.
+ */
+function resolveScopedSession(req, rawSession = 'default') {
+  const cleanSlug = String(rawSession || 'default').replace(/[^a-zA-Z0-9_\-]/g, '');
+  if (!cleanSlug) return null;
+  const sessionKey = req.tenant
+    ? `${req.user.id}_t${req.tenant.id}_${cleanSlug}`
+    : `${req.user.id}_${cleanSlug}`;
+  return { cleanSlug, sessionKey };
+}
+
+/**
+ * Message sending rate limiter middleware (per-tenant when X-Tenant-Id is present, else per-user)
  */
 const messageRateLimiter = (req, res, next) => {
   if (!req.user || !req.user.id) {
     return next();
   }
-  const userId = req.user.id;
+  const bucketKey = req.tenant ? `t_${req.tenant.id}` : `u_${req.user.id}`;
+  const limit = req.tenant ? (req.tenant.rate_limit_per_min || 50) : 50;
   const now = Date.now();
-  const limit = 50;
   const windowMs = 60000;
 
-  if (!messageRateLimits.has(userId)) {
-    messageRateLimits.set(userId, { count: 1, resetTime: now + windowMs });
+  if (!messageRateLimits.has(bucketKey)) {
+    messageRateLimits.set(bucketKey, { count: 1, resetTime: now + windowMs });
     return next();
   }
 
-  const limitData = messageRateLimits.get(userId);
+  const limitData = messageRateLimits.get(bucketKey);
   if (now > limitData.resetTime) {
-    // Reset window
     limitData.count = 1;
     limitData.resetTime = now + windowMs;
     return next();
@@ -146,7 +190,7 @@ const messageRateLimiter = (req, res, next) => {
   if (limitData.count >= limit) {
     return res.status(429).json({
       status: 'error',
-      message: `Too Many Requests: Rate limit exceeded. Maximum is ${limit} messages per minute per user.`
+      message: `Too Many Requests: Rate limit exceeded. Maximum is ${limit} messages per minute.`
     });
   }
 
@@ -156,12 +200,15 @@ const messageRateLimiter = (req, res, next) => {
 
 /**
  * POST /api/v1/send-message
- * Sends a WhatsApp message using user-scoped session.
+ * Sends a WhatsApp message using user/tenant-scoped session.
  */
-router.post('/send-message', authenticate, messageRateLimiter, async (req, res) => {
+router.post('/send-message', authenticate, resolveTenantContext, messageRateLimiter, async (req, res) => {
   const { phone, message, session, priority, otp } = req.body;
-  const userSessionId = session || 'default';
-  const sessionId = `${req.user.id}_${userSessionId}`;
+  const scoped = resolveScopedSession(req, session || 'default');
+  if (!scoped) {
+    return res.status(400).json({ status: 'error', message: 'Bad Request: Invalid session name.' });
+  }
+  const sessionId = scoped.sessionKey;
 
   // Request validation
   if (!phone || typeof phone !== 'string') {
@@ -244,14 +291,15 @@ router.get('/status', authenticate, (req, res) => {
 
 /**
  * GET /api/v1/sessions
- * Lists all WhatsApp sessions owned by the authenticated user/workspace
+ * Lists all WhatsApp sessions owned by the authenticated user (or scoped by X-Tenant-Id)
  */
-router.get('/sessions', authenticate, (req, res) => {
-  const prefix = `${req.user.id}_`;
+router.get('/sessions', authenticate, resolveTenantContext, (req, res) => {
+  const prefix = req.tenant ? `${req.user.id}_t${req.tenant.id}_` : `${req.user.id}_`;
   const userSessions = sessionManager.getAllSessionsStatus()
     .filter(s => s.id.startsWith(prefix))
     .map(s => ({
       sessionId: s.id.slice(prefix.length),
+      tenantId: req.tenant ? req.tenant.external_tenant_id : null,
       status: s.status,
       qr: s.qr
     }));
@@ -266,7 +314,7 @@ router.get('/sessions', authenticate, (req, res) => {
  * GET /api/v1/sessions/:sessionId
  * Fetches connection status and QR code for a specific dynamic session (for SaaS embedding)
  */
-router.get('/sessions/:sessionId', authenticate, (req, res) => {
+router.get('/sessions/:sessionId', authenticate, resolveTenantContext, (req, res) => {
   const cleanSessionId = String(req.params.sessionId || '').replace(/[^a-zA-Z0-9_\-]/g, '');
   if (!cleanSessionId || cleanSessionId !== req.params.sessionId) {
     return res.status(400).json({
@@ -275,8 +323,8 @@ router.get('/sessions/:sessionId', authenticate, (req, res) => {
     });
   }
 
-  const prefixedSessionId = `${req.user.id}_${cleanSessionId}`;
-  const session = sessionManager.sessions.get(prefixedSessionId);
+  const scoped = resolveScopedSession(req, cleanSessionId);
+  const session = sessionManager.sessions.get(scoped.sessionKey);
 
   if (!session) {
     return res.status(404).json({
@@ -289,6 +337,7 @@ router.get('/sessions/:sessionId', authenticate, (req, res) => {
     status: 'success',
     data: {
       sessionId: cleanSessionId,
+      tenantId: req.tenant ? req.tenant.external_tenant_id : null,
       status: session.status,
       qr: session.qr || null
     }
@@ -299,7 +348,7 @@ router.get('/sessions/:sessionId', authenticate, (req, res) => {
  * DELETE /api/v1/sessions/:sessionId
  * Gracefully logs out and removes a dynamic session via REST API
  */
-router.delete('/sessions/:sessionId', authenticate, async (req, res) => {
+router.delete('/sessions/:sessionId', authenticate, resolveTenantContext, async (req, res) => {
   const cleanSessionId = String(req.params.sessionId || '').replace(/[^a-zA-Z0-9_\-]/g, '');
   if (!cleanSessionId || cleanSessionId !== req.params.sessionId) {
     return res.status(400).json({
@@ -308,10 +357,10 @@ router.delete('/sessions/:sessionId', authenticate, async (req, res) => {
     });
   }
 
-  const prefixedSessionId = `${req.user.id}_${cleanSessionId}`;
+  const scoped = resolveScopedSession(req, cleanSessionId);
   try {
     const io = req.app.get('socketio');
-    await sessionManager.deleteSession(prefixedSessionId, io);
+    await sessionManager.deleteSession(scoped.sessionKey, io);
     return res.status(200).json({
       status: 'success',
       message: `Session '${cleanSessionId}' disconnected and removed.`
@@ -326,28 +375,30 @@ router.delete('/sessions/:sessionId', authenticate, async (req, res) => {
 
 /**
  * POST /api/v1/sessions
- * Creates or initializes a new WhatsApp session.
+ * Creates or initializes a new WhatsApp session (user or tenant-scoped).
  */
-router.post('/sessions', authenticate, async (req, res) => {
+router.post('/sessions', authenticate, resolveTenantContext, async (req, res) => {
   const { sessionId } = req.body;
+  const rawSession = sessionId || 'default';
 
-  if (!sessionId || typeof sessionId !== 'string') {
+  if (typeof rawSession !== 'string') {
     return res.status(400).json({
       status: 'error',
-      message: 'Bad Request: "sessionId" is required and must be a string.'
+      message: 'Bad Request: "sessionId" must be a string.'
     });
   }
 
   // Sanitize sessionId to prevent directory traversal (max 40 chars)
-  const cleanSessionId = sessionId.replace(/[^a-zA-Z0-9_\-]/g, '');
-  if (!cleanSessionId || cleanSessionId !== sessionId || cleanSessionId.length > 40) {
+  const cleanSessionId = rawSession.replace(/[^a-zA-Z0-9_\-]/g, '');
+  if (!cleanSessionId || cleanSessionId !== rawSession || cleanSessionId.length > 40) {
     return res.status(400).json({
       status: 'error',
       message: 'Bad Request: "sessionId" must be 1-40 alphanumeric characters (hyphens/underscores allowed).'
     });
   }
 
-  const prefixedSessionId = `${req.user.id}_${cleanSessionId}`;
+  const scoped = resolveScopedSession(req, cleanSessionId);
+  const prefixedSessionId = scoped.sessionKey;
 
   try {
     const io = req.app.get('socketio');
@@ -652,11 +703,14 @@ router.post('/broadcasts/:id/:action(pause|resume|cancel)', authenticate, async 
 
 /**
  * GET /api/v1/chats
- * Returns active chat threads list for a session.
+ * Returns active chat threads list for a session (user or tenant-scoped).
  */
-router.get('/chats', authenticate, async (req, res) => {
-  const userSessionId = req.query.session || 'default';
-  const sessionId = `${req.user.id}_${userSessionId}`;
+router.get('/chats', authenticate, resolveTenantContext, async (req, res) => {
+  const scoped = resolveScopedSession(req, req.query.session || 'default');
+  if (!scoped) {
+    return res.status(400).json({ status: 'error', message: 'Invalid session name.' });
+  }
+  const sessionId = scoped.sessionKey;
   try {
     const chats = await db.getChats(sessionId);
     return res.status(200).json({
@@ -664,7 +718,7 @@ router.get('/chats', authenticate, async (req, res) => {
       data: chats
     });
   } catch (err) {
-    console.error(`[API v1] Failed to fetch chats for session [${userSessionId}]:`, err.message);
+    console.error(`[API v1] Failed to fetch chats for session [${scoped.cleanSlug}]:`, err.message);
     return res.status(500).json({
       status: 'error',
       message: err.message || 'Failed to fetch conversations.'
@@ -674,11 +728,14 @@ router.get('/chats', authenticate, async (req, res) => {
 
 /**
  * GET /api/v1/chats/:phone/messages
- * Returns message history for a specific phone number.
+ * Returns message history for a specific phone number (user or tenant-scoped).
  */
-router.get('/chats/:phone/messages', authenticate, async (req, res) => {
-  const userSessionId = req.query.session || 'default';
-  const sessionId = `${req.user.id}_${userSessionId}`;
+router.get('/chats/:phone/messages', authenticate, resolveTenantContext, async (req, res) => {
+  const scoped = resolveScopedSession(req, req.query.session || 'default');
+  if (!scoped) {
+    return res.status(400).json({ status: 'error', message: 'Invalid session name.' });
+  }
+  const sessionId = scoped.sessionKey;
   const phone = req.params.phone;
 
   if (!phone) {
@@ -1287,13 +1344,16 @@ router.delete('/mcp/:id', authenticate, async (req, res) => {
 
 /**
  * POST /api/v2/messages
- * Enqueues a persistent message job with Idempotency-Key support (HTTP 202)
+ * Enqueues a persistent message job with Idempotency-Key & optional X-Tenant-Id support (HTTP 202)
  */
-router.post('/messages', authenticate, messageRateLimiter, async (req, res) => {
+router.post('/messages', authenticate, resolveTenantContext, messageRateLimiter, async (req, res) => {
   const { phone, message, session, priority, otp } = req.body;
   const idempotencyKey = req.headers['idempotency-key'] || req.body.idempotencyKey || null;
-  const userSessionId = session || 'default';
-  const sessionId = `${req.user.id}_${userSessionId}`;
+  const scoped = resolveScopedSession(req, session || 'default');
+  if (!scoped) {
+    return res.status(400).json({ status: 'error', message: 'Invalid session name.' });
+  }
+  const sessionId = scoped.sessionKey;
 
   if (!phone || typeof phone !== 'string') {
     return res.status(400).json({ status: 'error', message: '"phone" is required and must be a string.' });
@@ -1311,7 +1371,8 @@ router.post('/messages', authenticate, messageRateLimiter, async (req, res) => {
     const priorityLevel = (priority === 'high' || otp === true) ? 'high' : 'normal';
     const result = await sessionManager.sendMessage(sessionId, cleanPhone, message, priorityLevel, {
       idempotencyKey,
-      asyncQueue: true
+      asyncQueue: true,
+      tenantId: req.tenant ? req.tenant.id : null
     });
 
     if (result.deduplicated && result.job && result.job.message !== message) {
@@ -1441,6 +1502,51 @@ router.post('/webhooks/test', authenticate, async (req, res) => {
       timestamp: new Date().toISOString()
     });
     return res.json({ status: 'success', message: 'Test webhook dispatched. Check delivery logs.' });
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
+  }
+});
+
+// =========================================================
+// SAAS MULTI-TENANT MANAGEMENT ENDPOINTS
+// =========================================================
+
+router.get('/tenants', authenticate, async (req, res) => {
+  try {
+    const tenants = await db.getTenantsByOwner(req.user.id);
+    return res.json({ status: 'success', data: tenants });
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
+  }
+});
+
+router.post('/tenants', authenticate, async (req, res) => {
+  const { externalTenantId, name, rateLimitPerMin } = req.body;
+  if (!externalTenantId || !/^[a-zA-Z0-9_\-]{1,64}$/.test(String(externalTenantId))) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'externalTenantId is required (1-64 alphanumeric, hyphens, underscores).'
+    });
+  }
+  try {
+    const tenant = await db.resolveOrCreateTenant(req.user.id, externalTenantId, name, rateLimitPerMin || 50);
+    return res.status(201).json({ status: 'success', data: tenant });
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: err.message });
+  }
+});
+
+router.patch('/tenants/:externalTenantId', authenticate, async (req, res) => {
+  const { status, name, rateLimitPerMin } = req.body;
+  if (status && !['active', 'suspended'].includes(status)) {
+    return res.status(400).json({ status: 'error', message: 'status must be active or suspended.' });
+  }
+  try {
+    const updated = await db.updateTenant(req.user.id, req.params.externalTenantId, { status, name, rateLimitPerMin });
+    if (!updated) {
+      return res.status(404).json({ status: 'error', message: 'Tenant not found.' });
+    }
+    return res.json({ status: 'success', data: updated });
   } catch (err) {
     return res.status(500).json({ status: 'error', message: err.message });
   }

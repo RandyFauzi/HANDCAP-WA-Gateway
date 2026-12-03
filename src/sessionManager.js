@@ -245,9 +245,27 @@ async function initSession(sessionId, io = null, forceRestart = false) {
 
     sessions.set(sessionId, sessionData);
 
-  // Emit status helper — always uses globalIo so broadcasts work even when no user is in dashboard
+  // Emit status helper — always uses globalIo + syncs wa_sessions in MySQL
   const emitStatus = (status, extra = {}) => {
     sessionData.status = status;
+    const ownerUserId = parseInt(String(sessionId).split('_')[0], 10);
+    if (Number.isFinite(ownerUserId)) {
+      const db = require('./db');
+      const rawSlug = String(sessionId).replace(/^\d+_/, '');
+      const tenantMatch = rawSlug.match(/^t(\d+)_(.+)$/);
+      const tenantId = tenantMatch ? parseInt(tenantMatch[1], 10) : null;
+      const sessionSlug = tenantMatch ? tenantMatch[2] : rawSlug;
+      const connectedPhone = socket?.user?.id ? String(socket.user.id).split(':')[0].split('@')[0] : null;
+      db.upsertWaSession({
+        ownerUserId,
+        tenantId,
+        sessionKey: sessionId,
+        sessionSlug,
+        status,
+        phoneNumber: connectedPhone
+      });
+    }
+
     const ioRef = globalIo || io;
     if (ioRef) {
       const userId = sessionId.split('_')[0];
@@ -727,9 +745,13 @@ async function sendMessage(sessionId, phone, message, priority = 'normal', optio
   let jobId = 'JOB_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex');
   if (Number.isFinite(userId)) {
     try {
+      const rawSlug = String(sessionId).replace(/^\d+_/, '');
+      const tenantMatch = rawSlug.match(/^t(\d+)_(.+)$/);
+      const resolvedTenantId = options.tenantId || (tenantMatch ? parseInt(tenantMatch[1], 10) : null);
       const { job, deduplicated } = await db.createMessageJob({
         id: jobId,
         userId,
+        tenantId: resolvedTenantId,
         sessionId,
         recipient: formattedPhone,
         message: options.skipChatHistory ? '[REDACTED_SENSITIVE_MESSAGE]' : message,
@@ -820,6 +842,11 @@ async function deleteSession(sessionId, io = null) {
       console.error(`Error deleting session folder for ${sessionId}:`, err.message);
     }
   }
+
+  try {
+    const db = require('./db');
+    await db.deleteWaSessionRecord(sessionId);
+  } catch (e) {}
 
   const ioRef = globalIo || io;
   if (ioRef) {

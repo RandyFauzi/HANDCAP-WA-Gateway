@@ -258,7 +258,55 @@ async function connectDb() {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
       `);
 
-      console.log('Database tables initialized (users, api_keys, sent_messages, campaigns, campaign_recipients, chat_messages, mcp_registry, message_jobs, webhook_endpoints, webhook_deliveries).');
+      // Multi-Tenant SaaS: Tenants / Workspaces & WA Sessions Registry
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS tenants (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          owner_user_id INT NOT NULL,
+          external_tenant_id VARCHAR(100) NOT NULL,
+          name VARCHAR(150) NULL,
+          status VARCHAR(20) NOT NULL DEFAULT 'active',
+          rate_limit_per_min INT NOT NULL DEFAULT 50,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          UNIQUE KEY uq_owner_external_tenant (owner_user_id, external_tenant_id),
+          INDEX idx_tenants_owner (owner_user_id),
+          FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+      `);
+
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS wa_sessions (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          owner_user_id INT NOT NULL,
+          tenant_id INT NULL,
+          session_key VARCHAR(100) NOT NULL,
+          session_slug VARCHAR(64) NOT NULL,
+          phone_number VARCHAR(30) NULL,
+          status VARCHAR(20) NOT NULL DEFAULT 'disconnected',
+          last_connected_at TIMESTAMP NULL DEFAULT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          UNIQUE KEY uq_session_key (session_key),
+          INDEX idx_ws_owner_tenant (owner_user_id, tenant_id),
+          FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE SET NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+      `);
+
+      // Additive tenant_id column migrations on core operational tables
+      for (const tbl of ['message_jobs', 'campaigns', 'chat_messages', 'webhook_endpoints']) {
+        try {
+          const [tCols] = await pool.query(`SHOW COLUMNS FROM ${tbl} LIKE 'tenant_id'`);
+          if (tCols.length === 0) {
+            await pool.query(`ALTER TABLE ${tbl} ADD COLUMN tenant_id INT NULL, ADD INDEX idx_${tbl}_tenant (tenant_id)`);
+          }
+        } catch (err) {
+          console.warn(`Migration warning (${tbl}.tenant_id):`, err.message);
+        }
+      }
+
+      console.log('Database tables initialized (users, api_keys, sent_messages, campaigns, campaign_recipients, chat_messages, mcp_registry, message_jobs, webhook_endpoints, webhook_deliveries, tenants, wa_sessions).');
 
       // Seed main admin user if not exists (only when DB is empty; use env if provided)
       const email = process.env.ADMIN_EMAIL || 'randyfauzi24@gmail.com';
@@ -877,7 +925,7 @@ async function deleteMcpRegistry(id, userId) {
 // PERSISTENT MESSAGE JOBS (Queue & Idempotency)
 // =========================================================
 
-async function createMessageJob({ id, userId, sessionId, recipient, message, priority = 'normal', idempotencyKey = null }) {
+async function createMessageJob({ id, userId, tenantId = null, sessionId, recipient, message, priority = 'normal', idempotencyKey = null }) {
   if (!pool || !isConnected) throw new Error("Database not connected.");
   if (idempotencyKey) {
     const [existing] = await pool.query(
@@ -889,8 +937,8 @@ async function createMessageJob({ id, userId, sessionId, recipient, message, pri
     }
   }
   await pool.query(
-    'INSERT INTO message_jobs (id, user_id, session_id, recipient, message, priority, status, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-    [id, parseInt(userId), sessionId, recipient, message, priority, 'queued', idempotencyKey]
+    'INSERT INTO message_jobs (id, user_id, tenant_id, session_id, recipient, message, priority, status, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    [id, parseInt(userId), tenantId ? parseInt(tenantId) : null, sessionId, recipient, message, priority, 'queued', idempotencyKey]
   );
   const [rows] = await pool.query('SELECT * FROM message_jobs WHERE id = ?', [id]);
   return { job: rows[0], deduplicated: false };
@@ -1015,6 +1063,114 @@ async function getWebhookDeliveries(userId, limit = 30) {
   return rows;
 }
 
+// =========================================================
+// MULTI-TENANT SAAS (Tenants & WA Sessions)
+// =========================================================
+
+async function resolveOrCreateTenant(ownerUserId, externalTenantId, name = null, rateLimitPerMin = 50) {
+  if (!pool || !isConnected) throw new Error("Database not connected.");
+  const uid = parseInt(ownerUserId);
+  const extId = String(externalTenantId).trim();
+
+  const [existing] = await pool.query(
+    'SELECT * FROM tenants WHERE owner_user_id = ? AND external_tenant_id = ?',
+    [uid, extId]
+  );
+  if (existing.length > 0) {
+    return existing[0];
+  }
+
+  await pool.query(
+    'INSERT INTO tenants (owner_user_id, external_tenant_id, name, rate_limit_per_min) VALUES (?, ?, ?, ?)',
+    [uid, extId, name || extId, parseInt(rateLimitPerMin) || 50]
+  );
+  const [rows] = await pool.query(
+    'SELECT * FROM tenants WHERE owner_user_id = ? AND external_tenant_id = ?',
+    [uid, extId]
+  );
+  return rows[0];
+}
+
+async function getTenantsByOwner(ownerUserId) {
+  if (!pool || !isConnected) throw new Error("Database not connected.");
+  const [rows] = await pool.query(`
+    SELECT t.*,
+      (SELECT COUNT(*) FROM wa_sessions ws WHERE ws.tenant_id = t.id) AS total_sessions,
+      (SELECT COUNT(*) FROM wa_sessions ws WHERE ws.tenant_id = t.id AND ws.status = 'connected') AS connected_sessions
+    FROM tenants t
+    WHERE t.owner_user_id = ?
+    ORDER BY t.created_at DESC
+  `, [parseInt(ownerUserId)]);
+  return rows;
+}
+
+async function updateTenant(ownerUserId, externalTenantId, { status = null, name = null, rateLimitPerMin = null }) {
+  if (!pool || !isConnected) throw new Error("Database not connected.");
+  const updates = [];
+  const params = [];
+  if (status) { updates.push('status = ?'); params.push(status); }
+  if (name) { updates.push('name = ?'); params.push(name); }
+  if (rateLimitPerMin !== null && rateLimitPerMin !== undefined) {
+    updates.push('rate_limit_per_min = ?');
+    params.push(Math.max(1, parseInt(rateLimitPerMin) || 50));
+  }
+  if (updates.length === 0) return null;
+
+  params.push(parseInt(ownerUserId), String(externalTenantId));
+  await pool.query(
+    `UPDATE tenants SET ${updates.join(', ')} WHERE owner_user_id = ? AND external_tenant_id = ?`,
+    params
+  );
+  const [rows] = await pool.query(
+    'SELECT * FROM tenants WHERE owner_user_id = ? AND external_tenant_id = ?',
+    [parseInt(ownerUserId), String(externalTenantId)]
+  );
+  return rows[0] || null;
+}
+
+async function upsertWaSession({ ownerUserId, tenantId = null, sessionKey, sessionSlug, status = 'connecting', phoneNumber = null }) {
+  if (!pool || !isConnected) return null;
+  try {
+    const connectedAtSql = status === 'connected' ? 'NOW()' : 'last_connected_at';
+    await pool.query(`
+      INSERT INTO wa_sessions (owner_user_id, tenant_id, session_key, session_slug, phone_number, status, last_connected_at)
+      VALUES (?, ?, ?, ?, ?, ?, ${status === 'connected' ? 'NOW()' : 'NULL'})
+      ON DUPLICATE KEY UPDATE
+        status = VALUES(status),
+        phone_number = COALESCE(VALUES(phone_number), phone_number),
+        tenant_id = COALESCE(VALUES(tenant_id), tenant_id),
+        last_connected_at = ${connectedAtSql}
+    `, [parseInt(ownerUserId), tenantId ? parseInt(tenantId) : null, sessionKey, sessionSlug, phoneNumber, status]);
+    return true;
+  } catch (err) {
+    console.warn('upsertWaSession warning:', err.message);
+    return false;
+  }
+}
+
+async function getWaSessions(ownerUserId, tenantId = null) {
+  if (!pool || !isConnected) throw new Error("Database not connected.");
+  if (tenantId !== null) {
+    const [rows] = await pool.query(
+      'SELECT * FROM wa_sessions WHERE owner_user_id = ? AND tenant_id = ? ORDER BY created_at DESC',
+      [parseInt(ownerUserId), parseInt(tenantId)]
+    );
+    return rows;
+  }
+  const [rows] = await pool.query(
+    'SELECT * FROM wa_sessions WHERE owner_user_id = ? ORDER BY created_at DESC',
+    [parseInt(ownerUserId)]
+  );
+  return rows;
+}
+
+async function deleteWaSessionRecord(sessionKey) {
+  if (!pool || !isConnected) return;
+  try {
+    await pool.query('DELETE FROM wa_sessions WHERE session_key = ?', [sessionKey]);
+  } catch (err) {}
+}
+
 async function closeDb() {
   if (pool) {
     try {
@@ -1072,5 +1228,11 @@ module.exports = {
   deleteWebhookEndpoint,
   logWebhookDelivery,
   getWebhookDeliveries,
+  resolveOrCreateTenant,
+  getTenantsByOwner,
+  updateTenant,
+  upsertWaSession,
+  getWaSessions,
+  deleteWaSessionRecord,
   pool
 };
