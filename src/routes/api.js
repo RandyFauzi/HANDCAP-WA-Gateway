@@ -1102,23 +1102,29 @@ router.get('/admin/users/:id', authenticate, isAdmin, async (req, res) => {
  * Create a new user (Admin Only)
  */
 router.post('/admin/users', authenticate, isAdmin, async (req, res) => {
-  const { email, password } = req.body;
+  const { email, password, role } = req.body;
   if (!email || !password) {
     return res.status(400).json({
       status: 'error',
       message: 'Bad Request: email and password are required.'
     });
   }
+  if (typeof password !== 'string' || password.length < 6) {
+    return res.status(400).json({
+      status: 'error',
+      message: 'Password minimal harus terdiri dari 6 karakter.'
+    });
+  }
+  const safeRole = role === 'admin' ? 'admin' : 'user';
   try {
     const passwordHash = bcrypt.hashSync(password, 10);
-    const user = await db.createUser(email, passwordHash);
+    const user = await db.createUser(email, passwordHash, safeRole);
 
-    // Auto-generate a default API Key for this new user
-    const crypto = require('crypto');
+    // Auto-generate a default API Key for this new user (hashed only)
     const defaultKey = 'key_' + crypto.randomBytes(16).toString('hex');
     const keyHash = crypto.createHash('sha256').update(defaultKey).digest('hex');
     const keyPreview = defaultKey.substring(0, 8) + '...' + defaultKey.substring(defaultKey.length - 4);
-    await db.createApiKey(user.id, 'Default API Key', keyHash, keyPreview, defaultKey);
+    await db.createApiKey(user.id, 'Default API Key', keyHash, keyPreview);
 
     return res.status(200).json({
       status: 'success',
@@ -1138,8 +1144,8 @@ router.post('/admin/users', authenticate, isAdmin, async (req, res) => {
  * Update a user (Admin Only)
  */
 router.put('/admin/users/:id', authenticate, isAdmin, async (req, res) => {
-  const userId = req.params.id;
-  const { email, password } = req.body;
+  const userId = parseInt(req.params.id, 10);
+  const { email, password, role, isActive } = req.body;
   if (!email) {
     return res.status(400).json({
       status: 'error',
@@ -1148,7 +1154,9 @@ router.put('/admin/users/:id', authenticate, isAdmin, async (req, res) => {
   }
   try {
     const passwordHash = password ? bcrypt.hashSync(password, 10) : null;
-    const user = await db.updateUser(userId, email, passwordHash);
+    const safeRole = userId === 1 ? 'admin' : (role === 'admin' || role === 'user' ? role : null);
+    const safeActive = userId === 1 ? 1 : (isActive !== undefined && isActive !== null ? (Number(isActive) ? 1 : 0) : null);
+    const user = await db.updateUser(userId, email, passwordHash, safeRole, safeActive);
     return res.status(200).json({
       status: 'success',
       message: 'User updated successfully.',

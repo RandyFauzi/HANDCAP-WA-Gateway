@@ -3441,6 +3441,365 @@ print(response.json())`;
         setTimeout(loadWebhooks, 1000);
       } catch (err) {}
     }
+
+    // Overview Recent Campaigns Loader
+    async function loadOverviewCampaigns() {
+      try {
+        const res = await apiFetch('/api/v1/broadcasts');
+        const data = await res.json();
+        const tbody = document.getElementById('overview-recent-campaigns');
+        if (!tbody) return;
+
+        const hostEl = document.getElementById('stats-server-host');
+        if (hostEl) hostEl.innerText = window.location.host;
+
+        if (!data.data || data.data.length === 0) {
+          tbody.innerHTML = `<tr><td colspan="3" style="padding: 2rem; text-align: center; color: var(--text-muted); font-size: 0.82rem;">Belum ada kampanye. Buat kampanye pertama Anda!</td></tr>`;
+          const el = document.getElementById('stats-total-campaigns');
+          if (el) el.innerText = '0';
+          return;
+        }
+
+        const recent = data.data.slice(0, 6);
+        const totalSent = data.data.reduce((sum, c) => sum + (c.sent_count || 0), 0);
+
+        const totalCampaignsEl = document.getElementById('stats-total-campaigns');
+        if (totalCampaignsEl) totalCampaignsEl.innerText = data.data.length;
+
+        const sentEl = document.getElementById('stats-successful-broadcasts');
+        if (sentEl) sentEl.innerText = totalSent.toLocaleString('id-ID');
+
+        tbody.innerHTML = recent.map(c => {
+          const total = c.total_recipients || 1;
+          const processed = (c.sent_count || 0) + (c.failed_count || 0);
+          const percent = Math.min(100, Math.round((processed / total) * 100));
+
+          let badgeHtml = '';
+          let barColor = 'var(--primary)';
+          if (c.status === 'completed') {
+            badgeHtml = '<span style="background:#dcfce7;color:#16a34a;font-size:0.68rem;font-weight:700;padding:0.15rem 0.45rem;border-radius:999px;">Selesai</span>';
+            barColor = 'var(--success)';
+          } else if (c.status === 'processing') {
+            badgeHtml = '<span style="background:#fef3c7;color:#d97706;font-size:0.68rem;font-weight:700;padding:0.15rem 0.45rem;border-radius:999px;">Proses</span>';
+          } else if (c.status === 'paused') {
+            badgeHtml = '<span style="background:#e0e7ff;color:#4f46e5;font-size:0.68rem;font-weight:700;padding:0.15rem 0.45rem;border-radius:999px;">Dijeda</span>';
+          } else if (c.status === 'failed' || c.status === 'cancelled') {
+            badgeHtml = `<span style="background:#fee2e2;color:#dc2626;font-size:0.68rem;font-weight:700;padding:0.15rem 0.45rem;border-radius:999px;">${c.status === 'cancelled' ? 'Batal' : 'Gagal'}</span>`;
+            barColor = 'var(--danger)';
+          } else {
+            badgeHtml = '<span style="background:#e0e7ff;color:#4f46e5;font-size:0.68rem;font-weight:700;padding:0.15rem 0.45rem;border-radius:999px;">Antrean</span>';
+          }
+
+          return `
+            <tr style="border-bottom: 1px solid var(--border-color);">
+              <td style="padding: 0.75rem 1.35rem;">
+                <div style="font-weight: 700; color: var(--text-title); font-size: 0.82rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 200px;">${escapeHtml(c.name)}</div>
+                <div style="font-size: 0.72rem; color: var(--text-muted); margin-top: 0.1rem;">${new Date(c.created_at).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })}</div>
+              </td>
+              <td style="padding: 0.75rem 0.75rem; text-align: center;">${badgeHtml}</td>
+              <td style="padding: 0.75rem 1.35rem; text-align: right;">
+                <div style="font-size: 0.75rem; color: var(--text-muted); margin-bottom: 0.3rem;">${processed}/${total}</div>
+                <div style="height: 5px; background: var(--border-color); border-radius: 999px; width: 80px; margin-left: auto;">
+                  <div style="height: 100%; width: ${percent}%; background: ${barColor}; border-radius: 999px; transition: width 0.4s;"></div>
+                </div>
+              </td>
+            </tr>
+          `;
+        }).join('');
+      } catch (err) {
+        const tbody = document.getElementById('overview-recent-campaigns');
+        if (tbody) tbody.innerHTML = `<tr><td colspan="3" style="padding: 2rem; text-align: center; color: var(--text-muted);">Gagal memuat data kampanye.</td></tr>`;
+      }
+    }
+
+    // Admin Users CRUD Management
+    async function loadAdminUsers() {
+      const listContainer = document.getElementById('admin-users-list');
+      if (!listContainer) return;
+
+      try {
+        const response = await apiFetch('/api/v1/admin/users');
+        const res = await response.json();
+
+        if (response.ok && res.status === 'success') {
+          const users = res.data || [];
+          if (users.length === 0) {
+            listContainer.innerHTML = `
+              <tr>
+                <td colspan="5" style="text-align: center; padding: 3rem 0; color: var(--text-muted);">
+                  Belum ada pengguna terdaftar.
+                </td>
+              </tr>
+            `;
+            return;
+          }
+
+          listContainer.innerHTML = users.map(user => {
+            const formattedDate = new Date(user.created_at).toLocaleDateString('id-ID', {
+              day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit'
+            });
+            const isPrimaryAdmin = user.id === 1;
+            const roleLabel = (user.role || (isPrimaryAdmin ? 'admin' : 'user')).toUpperCase();
+            const isActive = user.is_active !== 0;
+            const deleteBtnAttr = isPrimaryAdmin ? 'disabled style="opacity: 0.4; cursor: not-allowed;"' : '';
+
+            return `
+              <tr>
+                <td><strong>#${user.id}</strong></td>
+                <td>
+                  <div style="display:flex; align-items:center; gap:0.5rem;">
+                    <span style="font-weight:600;">${escapeHtml(user.email)}</span>
+                  </div>
+                </td>
+                <td>
+                  <div style="display:flex; gap:0.35rem; align-items:center;">
+                    <span class="badge ${roleLabel === 'ADMIN' ? 'badge-success' : 'badge-info'}" style="font-size:0.68rem;">${roleLabel}</span>
+                    <span class="badge ${isActive ? 'badge-success' : 'badge-danger'}" style="font-size:0.68rem;">${isActive ? 'Aktif' : 'Nonaktif'}</span>
+                  </div>
+                </td>
+                <td>${formattedDate}</td>
+                <td style="text-align: right;">
+                  <div style="display:flex; gap:0.4rem; justify-content: flex-end;">
+                    <button onclick="viewUserDetail(${user.id})" class="btn-secondary" style="padding: 0.4rem 0.75rem; font-size: 0.75rem; border-radius: 4px;" title="Lihat Rincian Detail">
+                      <span>Detail</span>
+                    </button>
+                    <button onclick="openEditUserModal(${user.id}, '${escapeHtml(user.email)}', '${escapeHtml(user.role || 'user')}', ${isActive ? 1 : 0})" class="btn-secondary" style="padding: 0.4rem 0.75rem; font-size: 0.75rem; border-radius: 4px;" title="Edit Pengguna">
+                      <span>Edit</span>
+                    </button>
+                    <button onclick="handleDeleteUser(${user.id}, '${escapeHtml(user.email)}')" class="btn-danger" style="padding: 0.4rem 0.75rem; font-size: 0.75rem; border-radius: 4px;" ${deleteBtnAttr} title="Hapus Pengguna">
+                      <span>Hapus</span>
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            `;
+          }).join('');
+        } else {
+          showToast('Gagal', res.message || 'Gagal mengambil data pengguna.', 'error');
+          listContainer.innerHTML = `
+            <tr>
+              <td colspan="5" style="text-align: center; padding: 3rem 0; color: var(--danger);">
+                Gagal memuat pengguna: ${escapeHtml(res.message || 'Unknown error')}
+              </td>
+            </tr>
+          `;
+        }
+      } catch (err) {
+        showToast('Error', 'Kesalahan koneksi ke server gateway.', 'error');
+        listContainer.innerHTML = `
+          <tr>
+            <td colspan="5" style="text-align: center; padding: 3rem 0; color: var(--danger);">
+              Kesalahan koneksi ke server gateway.
+            </td>
+          </tr>
+        `;
+      }
+    }
+
+    async function viewUserDetail(userId) {
+      try {
+        const response = await apiFetch(`/api/v1/admin/users/${userId}`);
+        const res = await response.json();
+
+        if (response.ok && res.status === 'success') {
+          const data = res.data;
+          document.getElementById('detail-info-id').innerText = `#${data.user.id}`;
+          document.getElementById('detail-info-email').innerText = data.user.email;
+          document.getElementById('detail-info-joined').innerText = new Date(data.user.created_at).toLocaleDateString('id-ID', {
+            day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit'
+          });
+          document.getElementById('detail-info-keys-count').innerText = data.apiKeysCount;
+          document.getElementById('detail-info-campaigns-count').innerText = data.campaignsCount;
+
+          const keysList = document.getElementById('detail-api-keys-list');
+          if (!data.apiKeys || data.apiKeys.length === 0) {
+            keysList.innerHTML = '<tr><td colspan="3" style="text-align:center; color:var(--text-muted);">Tidak ada API key aktif.</td></tr>';
+          } else {
+            keysList.innerHTML = data.apiKeys.map(k => `
+              <tr>
+                <td><strong>${escapeHtml(k.name)}</strong></td>
+                <td><code style="font-family:monospace; background:var(--bg-slate); padding: 0.15rem 0.35rem; border-radius:4px; font-size:0.75rem;">${escapeHtml(k.key_preview)}</code></td>
+                <td>${new Date(k.created_at).toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' })}</td>
+              </tr>
+            `).join('');
+          }
+
+          const campaignsList = document.getElementById('detail-campaigns-list');
+          if (!data.campaigns || data.campaigns.length === 0) {
+            campaignsList.innerHTML = '<tr><td colspan="3" style="text-align:center; color:var(--text-muted);">Belum ada riwayat broadcast.</td></tr>';
+          } else {
+            campaignsList.innerHTML = data.campaigns.map(c => {
+              let statusBadge = `<span class="badge badge-info">${escapeHtml(c.status)}</span>`;
+              if (c.status === 'completed') statusBadge = '<span class="badge badge-success">Selesai</span>';
+              else if (c.status === 'processing') statusBadge = '<span class="badge badge-warning">Proses</span>';
+              else if (c.status === 'failed' || c.status === 'cancelled') statusBadge = `<span class="badge badge-danger">${escapeHtml(c.status)}</span>`;
+
+              return `
+                <tr>
+                  <td><strong>${escapeHtml(c.name)}</strong></td>
+                  <td>${statusBadge}</td>
+                  <td style="text-align: right; font-family:monospace;">
+                    <span style="color:var(--success); font-weight:700;">${c.sent_count}</span> / 
+                    <span style="color:var(--danger); font-weight:700;">${c.failed_count}</span> 
+                    (${c.total_recipients})
+                  </td>
+                </tr>
+              `;
+            }).join('');
+          }
+
+          const modal = document.getElementById('user-detail-modal');
+          modal.classList.add('active');
+          gsap.fromTo(modal.querySelector('.modal-card'), { scale: 0.9, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.3, ease: 'back.out(1.2)' });
+        } else {
+          showToast('Gagal', res.message || 'Gagal mengambil detail pengguna.', 'error');
+        }
+      } catch (err) {
+        showToast('Error', 'Gagal memuat detail pengguna.', 'error');
+      }
+    }
+
+    function closeUserDetailModal() {
+      const modal = document.getElementById('user-detail-modal');
+      gsap.to(modal.querySelector('.modal-card'), {
+        scale: 0.95, opacity: 0, duration: 0.25, ease: 'power2.in',
+        onComplete: () => modal.classList.remove('active')
+      });
+    }
+
+    function openAddUserModal() {
+      document.getElementById('add-user-form').reset();
+      const modal = document.getElementById('add-user-modal');
+      modal.classList.add('active');
+      gsap.fromTo(modal.querySelector('.modal-card'), { scale: 0.9, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.3, ease: 'back.out(1.2)' });
+    }
+
+    function closeAddUserModal() {
+      const modal = document.getElementById('add-user-modal');
+      gsap.to(modal.querySelector('.modal-card'), {
+        scale: 0.95, opacity: 0, duration: 0.25, ease: 'power2.in',
+        onComplete: () => modal.classList.remove('active')
+      });
+    }
+
+    async function handleCreateUser(e) {
+      e.preventDefault();
+      const email = document.getElementById('add-user-email').value.trim();
+      const password = document.getElementById('add-user-password').value;
+      const role = document.getElementById('add-user-role')?.value || 'user';
+      const btnSubmit = document.getElementById('btn-submit-add-user');
+
+      btnSubmit.disabled = true;
+      btnSubmit.innerHTML = '<div class="spinner"></div> <span>Menyimpan...</span>';
+
+      try {
+        const response = await apiFetch('/api/v1/admin/users', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password, role })
+        });
+        const res = await response.json();
+
+        if (response.ok && res.status === 'success') {
+          showToast('Sukses', `Pengguna ${email} berhasil terdaftar.`, 'success');
+          closeAddUserModal();
+          loadAdminUsers();
+        } else {
+          showToast('Gagal', res.message || 'Gagal membuat pengguna baru.', 'error');
+        }
+      } catch (err) {
+        showToast('Error', 'Kesalahan jaringan saat membuat pengguna.', 'error');
+      } finally {
+        btnSubmit.disabled = false;
+        btnSubmit.innerHTML = 'Simpan Akun';
+      }
+    }
+
+    function openEditUserModal(id, email, role = 'user', isActive = 1) {
+      document.getElementById('edit-user-form').reset();
+      document.getElementById('edit-user-id').value = id;
+      document.getElementById('edit-user-email').value = email;
+      const roleEl = document.getElementById('edit-user-role');
+      const activeEl = document.getElementById('edit-user-active');
+      if (roleEl) roleEl.value = role;
+      if (activeEl) activeEl.value = String(isActive);
+
+      const modal = document.getElementById('edit-user-modal');
+      modal.classList.add('active');
+      gsap.fromTo(modal.querySelector('.modal-card'), { scale: 0.9, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.3, ease: 'back.out(1.2)' });
+    }
+
+    function closeEditUserModal() {
+      const modal = document.getElementById('edit-user-modal');
+      gsap.to(modal.querySelector('.modal-card'), {
+        scale: 0.95, opacity: 0, duration: 0.25, ease: 'power2.in',
+        onComplete: () => modal.classList.remove('active')
+      });
+    }
+
+    async function handleUpdateUser(e) {
+      e.preventDefault();
+      const id = document.getElementById('edit-user-id').value;
+      const email = document.getElementById('edit-user-email').value.trim();
+      const password = document.getElementById('edit-user-password').value;
+      const role = document.getElementById('edit-user-role')?.value;
+      const isActive = document.getElementById('edit-user-active')?.value;
+      const btnSubmit = document.getElementById('btn-submit-edit-user');
+
+      btnSubmit.disabled = true;
+      btnSubmit.innerHTML = '<div class="spinner"></div> <span>Menyimpan...</span>';
+
+      const payload = { email, role, isActive: Number(isActive) };
+      if (password) payload.password = password;
+
+      try {
+        const response = await apiFetch(`/api/v1/admin/users/${id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const res = await response.json();
+
+        if (response.ok && res.status === 'success') {
+          showToast('Sukses', `Data pengguna berhasil diperbarui.`, 'success');
+          closeEditUserModal();
+          loadAdminUsers();
+        } else {
+          showToast('Gagal', res.message || 'Gagal memperbarui pengguna.', 'error');
+        }
+      } catch (err) {
+        showToast('Error', 'Kesalahan jaringan saat memperbarui pengguna.', 'error');
+      } finally {
+        btnSubmit.disabled = false;
+        btnSubmit.innerHTML = 'Simpan Perubahan';
+      }
+    }
+
+    async function handleDeleteUser(userId, email) {
+      const confirmDelete = await showCustomConfirm({
+        title: 'Hapus Akun Pengguna',
+        message: `Apakah Anda yakin ingin menghapus akun pengguna "${email}"? Semua API Keys dan riwayat kampanye miliknya akan dihapus permanen.`,
+        confirmText: 'Ya, Hapus Akun',
+        cancelText: 'Batal',
+        type: 'danger'
+      });
+
+      if (confirmDelete) {
+        try {
+          const response = await apiFetch(`/api/v1/admin/users/${userId}`, { method: 'DELETE' });
+          const res = await response.json();
+
+          if (response.ok && res.status === 'success') {
+            showToast('Sukses', `Pengguna ${email} berhasil dihapus.`, 'success');
+            loadAdminUsers();
+          } else {
+            showToast('Gagal', res.message || 'Gagal menghapus pengguna.', 'error');
+          }
+        } catch (err) {
+          showToast('Error', 'Kesalahan jaringan saat menghapus pengguna.', 'error');
+        }
+      }
+    }
   </script>
 </body>
 </html>
