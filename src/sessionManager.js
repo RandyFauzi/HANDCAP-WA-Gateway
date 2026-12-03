@@ -371,8 +371,29 @@ async function initSession(sessionId, io = null, forceRestart = false) {
 
     if (qr) {
       sessionData.qr = qr;
-      emitStatus('qr', { qr });
-      console.log(`[SessionManager: ${sessionId}] QR Code received. Scan via Web Dashboard.`);
+      try {
+        const QRCode = require('qrcode');
+        sessionData.qrDataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 320 });
+      } catch (qrErr) {
+        sessionData.qrDataUrl = null;
+      }
+      emitStatus('qr', { qr, qrDataUrl: sessionData.qrDataUrl });
+      console.log(`[SessionManager: ${sessionId}] QR Code received. Scan via Web Dashboard or External API.`);
+
+      const ownerId = parseInt(String(sessionId).split('_')[0], 10);
+      if (Number.isFinite(ownerId)) {
+        const rawSlug = String(sessionId).replace(/^\d+_/, '');
+        const tenantMatch = rawSlug.match(/^t(\d+)_(.+)$/);
+        dispatchWebhook(ownerId, 'session.update', {
+          sessionId: tenantMatch ? tenantMatch[2] : rawSlug,
+          internalTenantId: tenantMatch ? parseInt(tenantMatch[1], 10) : null,
+          status: 'qr',
+          qr,
+          qrDataUrl: sessionData.qrDataUrl,
+          timestamp: new Date().toISOString()
+        });
+      }
+
       try {
         const qrcodeTerminal = require('qrcode-terminal');
         qrcodeTerminal.generate(qr, { small: true });
@@ -388,6 +409,7 @@ async function initSession(sessionId, io = null, forceRestart = false) {
 
     if (connection === 'open') {
       sessionData.qr = null;
+      sessionData.qrDataUrl = null;
       sessionData.reconnectCount = 0;
       emitStatus('connected');
       console.log(`[SessionManager: ${sessionId}] Connected successfully!`);

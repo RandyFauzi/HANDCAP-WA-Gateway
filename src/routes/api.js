@@ -297,12 +297,16 @@ router.get('/sessions', authenticate, resolveTenantContext, (req, res) => {
   const prefix = req.tenant ? `${req.user.id}_t${req.tenant.id}_` : `${req.user.id}_`;
   const userSessions = sessionManager.getAllSessionsStatus()
     .filter(s => s.id.startsWith(prefix))
-    .map(s => ({
-      sessionId: s.id.slice(prefix.length),
-      tenantId: req.tenant ? req.tenant.external_tenant_id : null,
-      status: s.status,
-      qr: s.qr
-    }));
+    .map(s => {
+      const mem = sessionManager.sessions.get(s.id);
+      return {
+        sessionId: s.id.slice(prefix.length),
+        tenantId: req.tenant ? req.tenant.external_tenant_id : null,
+        status: s.status,
+        qr: s.qr,
+        qrDataUrl: mem?.qrDataUrl || null
+      };
+    });
 
   return res.status(200).json({
     status: 'success',
@@ -312,9 +316,9 @@ router.get('/sessions', authenticate, resolveTenantContext, (req, res) => {
 
 /**
  * GET /api/v1/sessions/:sessionId
- * Fetches connection status and QR code for a specific dynamic session (for SaaS embedding)
+ * Fetches connection status, raw QR string, and base64 PNG qrDataUrl for direct <img src> rendering
  */
-router.get('/sessions/:sessionId', authenticate, resolveTenantContext, (req, res) => {
+router.get('/sessions/:sessionId', authenticate, resolveTenantContext, async (req, res) => {
   const cleanSessionId = String(req.params.sessionId || '').replace(/[^a-zA-Z0-9_\-]/g, '');
   if (!cleanSessionId || cleanSessionId !== req.params.sessionId) {
     return res.status(400).json({
@@ -333,15 +337,50 @@ router.get('/sessions/:sessionId', authenticate, resolveTenantContext, (req, res
     });
   }
 
+  let qrDataUrl = session.qrDataUrl || null;
+  if (session.qr && !qrDataUrl) {
+    try {
+      const QRCode = require('qrcode');
+      qrDataUrl = await QRCode.toDataURL(session.qr, { margin: 2, width: 320 });
+      session.qrDataUrl = qrDataUrl;
+    } catch (e) {}
+  }
+
   return res.status(200).json({
     status: 'success',
     data: {
       sessionId: cleanSessionId,
       tenantId: req.tenant ? req.tenant.external_tenant_id : null,
       status: session.status,
-      qr: session.qr || null
+      qr: session.qr || null,
+      qrDataUrl
     }
   });
+});
+
+/**
+ * GET /api/v1/sessions/:sessionId/qr.png
+ * Returns QR Code directly as image/png binary
+ */
+router.get('/sessions/:sessionId/qr.png', authenticate, resolveTenantContext, async (req, res) => {
+  const cleanSessionId = String(req.params.sessionId || '').replace(/[^a-zA-Z0-9_\-]/g, '');
+  if (!cleanSessionId || cleanSessionId !== req.params.sessionId) {
+    return res.status(400).json({ status: 'error', message: 'Invalid sessionId format.' });
+  }
+  const scoped = resolveScopedSession(req, cleanSessionId);
+  const session = sessionManager.sessions.get(scoped.sessionKey);
+  if (!session || !session.qr) {
+    return res.status(404).json({ status: 'error', message: 'QR code not available (session may already be connected or not started).' });
+  }
+  try {
+    const QRCode = require('qrcode');
+    const pngBuffer = await QRCode.toBuffer(session.qr, { type: 'png', margin: 2, width: 320 });
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(pngBuffer);
+  } catch (err) {
+    return res.status(500).json({ status: 'error', message: 'Failed to render QR PNG.' });
+  }
 });
 
 /**
