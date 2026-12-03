@@ -1113,6 +1113,7 @@
       .broadcast-grid,
       .sandbox-grid,
       .webhook-form-grid,
+      .add-session-area,
       .form-row {
         grid-template-columns: 1fr !important;
       }
@@ -2651,9 +2652,11 @@ print(response.json())`;
     // PROFILE & API KEY MANAGEMENT FUNCTIONS
     // =========================================================
     function loadSettingsProfile() {
-      const emailInput = document.getElementById('settings-profile-email');
-      if (emailInput) {
-        emailInput.value = localStorage.getItem('handcap_user_email') || 'randyfauzi24@gmail.com';
+      const emailEl = document.getElementById('settings-profile-email');
+      if (emailEl) {
+        const email = localStorage.getItem('handcap_user_email') || 'randyfauzi24@gmail.com';
+        if (emailEl.tagName === 'INPUT') emailEl.value = email;
+        else emailEl.innerText = email;
       }
     }
 
